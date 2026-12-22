@@ -97,13 +97,13 @@ void ws_random(void *out, size_t len)
 }
 
 /* ---- call.c's stand-ins: a Voip stream that takes everything, no call microphone, a core that is never muted */
-int voip_open(unsigned rate, unsigned channels) { (void)rate; (void)channels; return 0; }
+int voip_open(unsigned rate, unsigned channels, int strict_gen) { (void)strict_gen; (void)rate; (void)channels; return 0; }
 int voip_write(const void *data, size_t len) { (void)data; (void)len; usleep(20000); return 0; }
 long long voip_queued_us(void) { return 0; }
 void voip_close(void) {}
 float callmic_echo_cap(void) { return -30; }
 int callmic_present(void) { return 0; }
-int callmic_open(void) { return -1; }
+int callmic_open(int strict_gen) { (void)strict_gen; return -1; }
 int callmic_read(const void **data) { (void)data; return -1; }
 void callmic_close(void) {}
 void core_call_listen(int on) { (void)on; }

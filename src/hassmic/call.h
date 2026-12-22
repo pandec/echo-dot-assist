@@ -18,7 +18,8 @@
 enum { CALL_IDLE, CALL_CALLING, CALL_RINGING, CALL_LIVE,
        CALL_ANSWERING };                /* a plugin's: a person answered here, its far side not in yet (never Drop In's,
                                          * whose states Home Assistant sees) */
-enum { CALL_NOBODY = 0, CALL_DROPIN = 1, CALL_HFP = 2,          /* CALL_HFP: a phone's call over Bluetooth (hfp.c) */
+enum { CALL_NOBODY = 0, CALL_DROPIN = 1, CALL_HFP = 2,
+       CALL_WYOMING = 3,                 /* an existing assistant request holds the audio only */
        CALL_PLUGIN = 16 };                                         /* CALL_PLUGIN + the broker's entry: a plugin's */
 /* Lock-free (one atomic): any lock or none.  call_claim: 0 WHO has it now (or had it), -1 another has it */
 int  call_claim(int who);
@@ -36,6 +37,13 @@ enum { CALL_CODEC_OPUS, CALL_CODEC_PCM };
 #define CALL_PCM_BYTES (CALL_FRAME * 2)
 int  call_begin(int who, int codec, void (*send)(const uint8_t *frame, size_t len, uint32_t seq, void *arg), void *arg);
 void call_end(int gen);
+int  call_gen_is(int gen);             /* backend: still wanted during a slow open? */
+/* Wyoming only. No fallback to micAsr. Status: -1 failed or stale, else the gate's flags.
+ * Clear drops buffered playback on interruption and preserves the reference of what already played. */
+enum { CALL_LISTEN = 1, CALL_NEAR = 2 }; /* listening includes the hangover, near is this frame only */
+int  call_wyoming_status(int gen);
+void call_wyoming_clear(int gen);
+void call_wait_closed(int gen);        /* bounded wait for the player to restore the mode on shutdown, no core_lock */
 /* A frame that came in: seq numbers the frames from the far end in order.  Of the media's codec: Opus, or PCM of
  * exactly CALL_PCM_BYTES (anything else is dropped) */
 void call_rx(int gen, uint32_t seq, const uint8_t *frame, size_t len);

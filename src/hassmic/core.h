@@ -106,6 +106,11 @@ extern int core_local_wake, core_port, core_sendspin_port, core_web_port;
  * the echo canceller keeps the reply out of it */
 extern int core_duplex;
 
+/* Wyoming -D -C, under core_lock. Only a run from this Echo's own wake word can change audio paths. */
+int  core_wyoming_wake(void);
+int  core_wyoming_live(void);                   /* finished replaying the beginning of the request */
+void core_wyoming_frame(const void *pcm, size_t len, int listen);
+
 /* lock held */
 enum state core_state(void);
 int core_run_open(void);                        /* a run is open: past IDLE, or the mic streams to one (-w remote's wake word run) */

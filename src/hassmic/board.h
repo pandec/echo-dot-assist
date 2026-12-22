@@ -108,6 +108,7 @@ struct board {
      * 2026-11-17), cannoli (a user's phone calls, 2026-11-26); PLAN.md "Calls with Amazon's call microphone"; the
      * Android models' as stock's (audio_android.c), radar's and laser's from the firmware */
     int call_mic;
+    int wyoming_call;                   /* -D -C: allow a local request to use the native call path */
     /* call.c's echo estimate on that path held this many dB under what plays (after a call's first 2 s): micHfp's AGC
      * puts speech at the playback's level, and an uncapped estimate ducked every quick reply.  Measured: the echo left
      * well under it (donut, biscuit: PLAN.md "Calls with Amazon's call microphone"; cannoli, a user's traces,

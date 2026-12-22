@@ -26,7 +26,7 @@ static int16_t played[PLAYED_MAX];
 static atomic_int nplayed;
 static long long voip_t0, voip_written_us;
 static pthread_mutex_t vm = PTHREAD_MUTEX_INITIALIZER;
-int voip_open(unsigned rate, unsigned channels) { (void)rate; (void)channels; pthread_mutex_lock(&vm); voip_t0 = now_us(); voip_written_us = 0; pthread_mutex_unlock(&vm); return 0; }
+int voip_open(unsigned rate, unsigned channels, int strict_gen) { (void)strict_gen; (void)rate; (void)channels; pthread_mutex_lock(&vm); voip_t0 = now_us(); voip_written_us = 0; pthread_mutex_unlock(&vm); return 0; }
 int voip_write(const void *data, size_t len)
 {
     int n = atomic_load(&nplayed), k = (int)(len / 2);
@@ -50,7 +50,7 @@ static int (*near_at)(long long ms), (*echo_at)(long long ms);
 static long long hfp_next;
 float callmic_echo_cap(void) { return -30; }
 int callmic_present(void) { return atomic_load(&hfp_on); }
-int callmic_open(void) { if (!atomic_load(&hfp_on)) return -1; hfp_next = now_us(); return 0; }
+int callmic_open(int strict_gen) { (void)strict_gen; if (!atomic_load(&hfp_on)) return -1; hfp_next = now_us(); return 0; }
 int callmic_read(const void **data)
 {
     static int16_t b[800]; static long ph;

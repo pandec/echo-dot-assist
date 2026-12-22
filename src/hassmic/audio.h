@@ -79,7 +79,8 @@ int  audio_a2dp_aipc(void);
  * mode 1": the canceller tuned for calls, noise dependent volume), which takes 10 dB more of the far end out of micAsr
  * than the TTS stream gets (2026-10-08, biscuit: the same speech at -48 dBFS in micRaw left -60..-66 dBFS in micAsr on
  * Voip, -45..-58 on TTS, over a -72 floor).  Like the music stream otherwise; voip_queued_us is what has not played. */
-int       voip_open(unsigned rate, unsigned channels);
+/* strict_gen: 0 for ordinary calls. Wyoming requires confirmed call mode and cancels setup on revocation. */
+int       voip_open(unsigned rate, unsigned channels, int strict_gen);
 /* A call's own microphone (call.c): on the Dots the mixer's micHfp, which carries Amazon's "Voice" pipeline while the
  * front end is in call mode (a Voip stream open; AFE.cfg: VoIP echo canceller, residual echo suppressor, noise
  * reduction, comfort noise, AGC to -22 dBFS, a presence EQ, a limiter; no beamformer) and the bare mic otherwise
@@ -90,7 +91,7 @@ int       callmic_present(void);
 /* the echo estimate's cap on that path (call.c), dB under what plays (board.call_echo_cap_db: measured, -30 on the
  * Dots); 0: none, the estimate learns up to 0 dB as on micAsr */
 float     callmic_echo_cap(void);
-int       callmic_open(void);
+int       callmic_open(int strict_gen);
 int       callmic_read(const void **data);
 void      callmic_close(void);
 int       voip_write(const void *data, size_t len);

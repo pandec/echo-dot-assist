@@ -51,7 +51,8 @@ Options for `ARGS`, several separated by spaces (`ARGS="-E -L"`):
 | `-m <pryon.manifest>` | The wake word model to start with (the path of an Amazon model's `pryon.manifest`), until one is picked in Home Assistant. |
 | `-w remote` | The wake word is heard by Home Assistant, not by the Echo: the Echo streams the microphone to it all the time. The same as the engine "Home Assistant" on the settings page, which then cannot change the engine. |
 | `-E` | None of the Echo's own sounds: the wake sound, and the tones of the action button, the microphones, the volume and Bluetooth. Identify and calls still sound. |
-| `-D` | Wyoming only: the microphone keeps streaming while a reply plays, for a realtime agent (such as hermes-talk's Echo surface). The echo canceller keeps the reply out. A wake word during the reply, the Echo's or Home Assistant's (`-w remote`), leaves the reply to that agent. |
+| `-D` | Wyoming only. The microphone keeps streaming while a reply plays. A realtime agent handles interruptions. Some speaker audio can remain in the microphone signal. |
+| `-C` | Experimental [native Wyoming audio](#native-wyoming-audio) for Echo Show 5 (2nd gen). Requires `-D`, local wake and a compatible client. Off by default. |
 | `-L` | Leave the light ring alone. |
 | `-V` | Leave the volume buttons alone. |
 | `-z 0` | No Sendspin player (Music Assistant). |
@@ -128,6 +129,39 @@ makes it a Wyoming satellite instead (port 16700). ESPHome does much more:
 | Encrypted link | ✅ key set by Home Assistant | ❌ plain TCP |
 | Online updates | ✅ | ❌ pushed from your PC only |
 | Settings page, setup from a phone, factory reset | ✅ | ✅ |
+
+### Native Wyoming audio
+
+On Echo Show 5 (2nd gen, `cronos`), set `PROTO=wyoming` and add `-D -C` to `ARGS`. Keep the wake word on the Echo.
+An unsupported combination prevents startup. Remove `-C` and restart to restore ordinary duplex.
+
+**Restrict the existing Wyoming port to a trusted gateway.** Wyoming uses plain TCP and has no authentication.
+Connect only while access is authorized. Disconnect to revoke access. A request ID only matches messages to a wake.
+The Echo keeps the listening indicator on. Mute, the action button (both volume keys together on this model),
+or a recognized local stop command ends the session. A new session needs a new local wake.
+
+The extension uses Amazon's call microphone beside the wake detector and checks for echoes of recent playback.
+It shares the audio hardware with calls and cannot take it from an existing call. It creates no phone or Drop In call.
+Echo rejection and interruption depend on the room and speaker level. Use the built-in speaker.
+
+#### Gateway protocol
+
+1. Send `run-satellite` as usual. Only an eligible local wake adds a positive integer `hassmic_call_id` to
+   `run-pipeline`. Without a start event the ordinary Wyoming pipeline continues.
+2. Send `hassmic-call-start` on that connection. Each custom event uses a Wyoming data block containing only
+   `{"hassmic_call_id":N}`, with the offered integer in place of `N`. Keep reading ordinary microphone audio during
+   setup. Wait for `hassmic-call-ready` before sending playback. On `hassmic-call-refused` or no reply within
+   seven seconds, disconnect.
+3. After readiness, each uplink `audio-chunk` and downlink `hassmic-call-audio` carries exactly 640 bytes of
+   16 kHz mono signed 16-bit little-endian PCM. Pace playback at one frame every 20 ms. Pad a short final frame
+   with zeros. Do not send standard playback events. Uplink `hassmic_near` is true when the gate detects a local
+   talker in that frame. To interrupt, discard pending output and send `hassmic-call-clear`. Audio already in the
+   device output buffer can still play.
+4. Send `hassmic-call-stop` to end immediately. Allow for the playback tail first if needed. Listen for
+   `hassmic-call-ended` from the offer onward. A local stop or mute can revoke the ID even before setup.
+   Cancel pending work for that ID. There is no `played` event in native mode. Pause, error,
+   failed native audio, or ten minutes since start also ends the session. The gateway should enforce its own
+   shorter inactivity limit.
 
 ### The ESPHome version on the device page
 

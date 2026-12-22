@@ -12,7 +12,9 @@ RING    ?= src/hassmic/ring.c
 SCREEN  ?= src/hassmic/screen_none.c
 
 NDK     ?= $(CURDIR)/toolchain/android-ndk-r21e
-CC      := $(NDK)/toolchains/llvm/prebuilt/linux-x86_64/bin/$(TARGET)-clang
+NDK_HOST ?= $(if $(filter Darwin,$(shell uname -s)),darwin-x86_64,linux-x86_64)
+NDK_BIN := $(NDK)/toolchains/llvm/prebuilt/$(NDK_HOST)/bin
+CC      := $(NDK_BIN)/$(TARGET)-clang
 STOCK   := $(CURDIR)/firmware/$(DEVICE)/rootfs/system/lib
 # STUBS=1: link against stand-ins for the stock libraries, built from devices/$(DEVICE)/stubs/*.syms (tools/mkstubs.sh):
 # same soname, the same function names, empty.  The binaries come out byte-identical; CI builds this way, without the
@@ -55,7 +57,7 @@ ifneq ($(shell printf %s '$(PLUGINS_LEAST_INDEX) $(PLUGINS_LEAST_REVOKED)' | gre
 $(error PLUGINS_LEAST_INDEX, PLUGINS_LEAST_REVOKED: whole numbers, the serials this build takes at least (keys/plugins.conf, scripts/plugins-least.sh))
 endif
 PLUGINS_PUB_HEX := $(shell od -An -tx1 -v $(PLUGINS_PUB) 2>/dev/null | tr -d ' \n')
-ifneq ($(words $(PLUGINS_PUB_HEX))$(shell printf %s '$(PLUGINS_PUB_HEX)' | wc -c),164)
+ifneq ($(words $(PLUGINS_PUB_HEX))$(strip $(shell printf %s '$(PLUGINS_PUB_HEX)' | wc -c)),164)
 $(error PLUGINS_PUB "$(PLUGINS_PUB)": not a public key of 32 bytes (keys/plugins.conf, secrets/fork.conf))
 endif
 # A key under which any signature holds (src/include/edkey.h: small order; the null signature verifies under it for
@@ -104,7 +106,7 @@ endif
 endif
 PLUGINS_PUB2_HEX := $(if $(PLUGINS_PUB2),$(shell od -An -tx1 -v $(PLUGINS_PUB2) 2>/dev/null | tr -d ' \n'))
 ifneq ($(PLUGINS_PUB2),)
-ifneq ($(words $(PLUGINS_PUB2_HEX))$(shell printf %s '$(PLUGINS_PUB2_HEX)' | wc -c),164)
+ifneq ($(words $(PLUGINS_PUB2_HEX))$(strip $(shell printf %s '$(PLUGINS_PUB2_HEX)' | wc -c)),164)
 $(error PLUGINS_PUB2 "$(PLUGINS_PUB2)": not a public key of 32 bytes (keys/plugins.conf, secrets/fork.conf))
 endif
 ifeq ($(PLUGINS_PUB2_HEX),$(PLUGINS_PUB_HEX))
@@ -404,7 +406,7 @@ MBEDTLS_C     := $(sort $(wildcard $(MBEDTLS_DIR)/library/*.c))     # (sorted: m
 MBEDTLS_H     := $(wildcard $(MBEDTLS_DIR)/*.h $(MBEDTLS_DIR)/include/*/*.h $(MBEDTLS_DIR)/library/*.h)
 MBEDTLS_INC   := -I$(MBEDTLS_DIR)/include -I$(MBEDTLS_DIR) -DMBEDTLS_CONFIG_FILE='"hassmic_config.h"'
 MBEDTLS_FLAGS := -O2 -fPIE $(MBEDTLS_INC) -I$(MBEDTLS_DIR)/library
-AR_ARM        := $(NDK)/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
+AR_ARM        := $(NDK_BIN)/llvm-ar
 $(OUT)/mbedtls/%.o: $(MBEDTLS_DIR)/library/%.c $(MBEDTLS_H)
 	@mkdir -p $(@D)
 	$(CC) $(MBEDTLS_FLAGS) -c $< -o $@
@@ -516,7 +518,7 @@ UNIT := $(MBEDTLS_INC) src/hassmic/hash.c src/hassmic/ws.c src/hassmic/tls.c src
 # One target per test, so make -j unit runs them side by side (tests/run.py does: most of them wait or compile).
 UNIT_TESTS := hash http ws noise ble_crypto micgain micend wakeauto afemeta wordtail scorebias stopcheck wakealign wifimotion wifirssi ultrasound ambtemp jack spkgain tz apcountry geo statefile ledq micdenoise earsup dha_jwt a2dp_codecs cvsd msbc scoaudio \
 	sbc web_crypto web_tar web_soundpack web_matrix web_loudness ring_pack mww blueprint_dropin buttons buttons_privacy buttons_grab afe_parcel lux ring_band ringlive ringviz sounds wifictl ringbar volcurve band_map setup_wipe setup_fixed firmware kiosk backlight avahi hasslink alexaoff trial \
-	screen ui touch json pb uninstall_boot sysinstall_aligners resample mixsteer tsguard playclose fork_release plugrun plugmsg hmplugin plugin_store plugin_broker plugin_index logread ha_names call dropin web_browse web_rows web_wall netio \
+	screen ui touch json pb uninstall_boot sysinstall_aligners resample mixsteer tsguard playclose fork_release plugrun plugmsg hmplugin plugin_store plugin_broker plugin_index logread ha_names call wyoming_call dropin web_browse web_rows web_wall netio \
 	zb_crypto notice triage esphome_version wiki web_peer_labels
 unit: $(addprefix unit-,$(UNIT_TESTS))
 unit-list:                              # CI splits make unit by these
@@ -847,6 +849,10 @@ unit-scoaudio:
 unit-call:
 	@mkdir -p build
 	cc -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/hassmic -Isrc/include tests/unit/call_test.c src/hassmic/call.c src/hassmic/logread.c src/hassmic/micgain.c -lopus -lm -lpthread -o build/call_test && build/call_test
+# Wyoming native duplex: a fake clock, no audio devices, files, threads or network.
+unit-wyoming_call:
+	@mkdir -p build
+	cc -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/hassmic -Isrc/include tests/unit/wyoming_call_test.c src/hassmic/wyoming.c src/hassmic/json.c src/hassmic/micgain.c -lopus -lm -lpthread -o build/wyoming_call_test && build/wyoming_call_test
 # Drop In (dropin.c) with call.c's media, against a stand-in of the other Echo over loopback UDP: frames sent again by
 # a host on the LAN (taken once, the address and the call's life by the newest only), the events the core is told
 # while it is held up (its "idle" never lost, the claim let go after the last)

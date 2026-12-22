@@ -202,7 +202,7 @@ void      plug_close(void) { s_close(&plug); }
 long long bt_queued_us(void) { return s_queued_us(&bt); }
 int       bt_write(const void *data, size_t len) { return s_write(&bt, data, len); }
 void      bt_close(void) { s_close(&bt); }
-int       voip_open(unsigned rate, unsigned channels) { return s_open(&voip, rate, channels, MIXER_PLAY_VOIP); }
+int       voip_open(unsigned rate, unsigned channels, int strict_gen) { (void)strict_gen; return s_open(&voip, rate, channels, MIXER_PLAY_VOIP); }
 long long voip_queued_us(void) { return s_queued_us(&voip); }
 int       voip_write(const void *data, size_t len) { return s_write(&voip, data, len); }
 void      voip_close(void) { s_close(&voip); }
@@ -212,8 +212,9 @@ void      voip_close(void) { s_close(&voip); }
 static MixerHandle callmic; static int callmic_held;
 int callmic_present(void) { return board.call_mic; }
 float callmic_echo_cap(void) { return board.call_echo_cap_db; }
-int callmic_open(void)
+int callmic_open(int strict_gen)
 {
+    (void)strict_gen;
     if (callmic) return 0;
     callmic = MixerOpenRec("micHfp");
     if (!callmic) return -1;

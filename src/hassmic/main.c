@@ -11,6 +11,7 @@
  *     -i port  Drop In audio between Echos, UDP (default 28932, 0 = off; needs -a; see dropin.c)
  *     -z port  Sendspin player port (default 28928, 0 = off)
  *     -T       print the Sendspin pairing token (paste it into Music Assistant to pair) and exit
+ *     -D       Wyoming duplex. -C also offers native call audio after a local wake (cronos).
  *     -L no LED ring   -E no earcon on wake   -V leave the volume buttons alone   -S print the avahi service file and exit
  *
  * Default ports 26053 (ESPHome) and 16700 (Wyoming): the stock firewall only admits inbound TCP 16384-32767.
@@ -58,6 +59,7 @@
 #include "davs.h"
 #include "dropin.h"
 #include "call.h"
+#include "wyoming.h"
 #include "duck.h"
 #include "ringstop.h"
 #include "micdenoise.h"
@@ -268,6 +270,7 @@ static int arb_port = 28930;                        /* 0 = no wake word arbitrat
 static int dropin_port = 28932;                     /* 0 = no Drop In (needs the arbitration network) */
 int core_web_port = 28931;                           /* 0 = no settings page */
 int core_duplex;
+static int wy_call_opt;
 int core_local_wake = 1, core_port, core_sendspin_port = 28928;       /* 0 = Sendspin off */
 static const struct proto *proto = &proto_esphome;
 
@@ -1122,6 +1125,35 @@ static void mic_out(const void *pcm, size_t len)    /* lock held: a request's au
     if (req_open) plugin_request_audio(pcm, len);
 }
 
+static void mic_level(const int16_t *pcm, size_t n)    /* the band's listening bar */
+{
+    double e = 0;
+    for (size_t i = 0; i < n; i++) e += (double)pcm[i] * pcm[i];
+    int db10 = e > 0 ? (int)lround(100 * log10(e / n / (32768.0 * 32768.0))) : -1000;
+    ring_level(db10); screen_level(db10);
+}
+
+/* The offer is made in proto->start, just before streaming and req_open. mic_stopped revokes it.
+ * A button, a follow-up and a server's detection never count as this Echo hearing its wake word. */
+int core_wyoming_wake(void)
+{
+    return wy_call_opt && core_duplex && core_local_wake && proto == &proto_wyoming &&
+           connected && satellite_running && run_source == PLUGIN_REQ_WAKE_WORD && !core_muted() && !atomic_load(&quit);
+}
+
+int core_wyoming_live(void)
+{
+    return req_open && atomic_load(&streaming) && tx_on && !replay_from && !tx_behind_ms;
+}
+
+void core_wyoming_frame(const void *pcm, size_t len, int listen)
+{
+    if (!atomic_load(&streaming) || !req_open || !core_wyoming_wake() || !wy_call_ready()) return;
+    listening(listen);                  /* let Amazon's canceller adapt except during near speech */
+    mic_out(pcm, len);                  /* already processed by the Voice pipeline and the call gate */
+    mic_level(pcm, len / 2);
+}
+
 static void lead_in(void)
 {
     static const int16_t zero[1024];
@@ -1743,6 +1775,7 @@ int core_mic_denoise(int set)
 /* lock held.  The mic stream to the pipeline has stopped. */
 static void mic_stopped(void)
 {
+    if (wy_call_opt) wy_call_end();
     if (mic_end.mode && !mic_end.ended && mic_end.heard) {     /* for tuning (issue #66) */
         const int lg = log_on(LOG_REQUESTS);            /* one look for the line's three pieces */
         if (lg) fprintf(stderr, "end of request: not heard here first (talker heard %d ms, quiet for %d ms", mic_end.heard * 10, mic_end.quiet * 10);
@@ -2028,7 +2061,16 @@ static int stop_stale(const unsigned *gen)                                  /* l
 static void stop_word(const unsigned *gen)
 {
     int ended = 0, paused = 0, told = 0;
-    pthread_mutex_lock(&core_lock); int stale = stop_stale(gen); pthread_mutex_unlock(&core_lock);
+    pthread_mutex_lock(&core_lock);
+    int stale = stop_stale(gen);
+    if (!stale && wy_call_offered()) {
+        stop_ms = mono_ms(); stop_cut = 1;
+        req_ending(PLUGIN_REQEND_CANCELLED);
+        core_pipeline_finish();
+        pthread_mutex_unlock(&core_lock);
+        return;
+    }
+    pthread_mutex_unlock(&core_lock);
     if (stale) return;
     if (core_call_hangup("stop")) ended = 1;                                 /* and the pipeline its wake word opened */
     pthread_mutex_lock(&core_lock);
@@ -2406,9 +2448,7 @@ static void send_out(const int16_t *pcm, size_t n, int sound)
             micgain_run(&mic_gain, src, out, m);
             if (sound && wake_auto_quiet) memset(out, 0, m * sizeof out[0]);     /* the sound "auto" played: not for HA */
             mic_out(out, m * 2);
-            double e = 0; for (size_t i = 0; i < m; i++) e += (double)out[i] * out[i];   /* the band's listening bar */
-            int db10 = e > 0 ? (int)lround(100 * log10(e / m / (32768.0 * 32768.0))) : -1000;
-            ring_level(db10); screen_level(db10);
+            mic_level(out, m);
         }
         pcm += k; n -= k;
     }
@@ -3882,6 +3922,13 @@ static void on_action(void)
     button_event(BUTTON_ACTION, 0);
     if (core_call_button()) return;                     /* a call rang (answered) or ran (ended): Drop In's, a plugin's */
     pthread_mutex_lock(&core_lock);
+    if (wy_call_offered()) {
+        /* Synchronous: a press queued until the next capture block could start a new run after a disconnect. */
+        req_ending(PLUGIN_REQEND_CANCELLED);
+        core_pipeline_finish();
+        pthread_mutex_unlock(&core_lock);
+        return;
+    }
     int busy = state == LISTENING || state == THINKING;
     pthread_mutex_unlock(&core_lock);
     if (!busy && !atomic_load(&alarm_on) && music_button()) return;   /* a ring is trigger's to stop */
@@ -4556,6 +4603,7 @@ static void *volume_led_thread(void *arg)
     int tick = 0;
     (void)arg;
     while (!atomic_load(&quit)) {
+        if (wy_call_opt) { pthread_mutex_lock(&core_lock); wy_call_tick(); pthread_mutex_unlock(&core_lock); }
         if (++tick % 10 == 0) { volume_sync(); music_volume_write(); }
         fake_speaker();                                 /* tests only: at once, as btout.c tells it on the Echo */
         long long at = atomic_load(&vol_clear_at);
@@ -4761,6 +4809,16 @@ int core_own_sound(void)
            || atomic_load(&tts_on);
 }
 
+static void wyoming_shutdown(void)
+{
+    if (!wy_call_opt) return;
+    atomic_store(&quit, 1);
+    pthread_mutex_lock(&core_lock);
+    int gen = wy_call_shutdown();
+    pthread_mutex_unlock(&core_lock);
+    if (gen) call_wait_closed(gen);
+}
+
 #define CAP_HELD_MS 100
 static void *capture_thread(void *arg)
 {
@@ -4785,7 +4843,7 @@ static void *capture_thread(void *arg)
         }
         const void *pcm; int n = cap_read(&pcm);
         if (n > 0) got_ms = mono_ms();
-        if (n < 0) { fprintf(stderr, "capture: fatal\n"); atomic_store(&quit, 1); break; }
+        if (n < 0) { fprintf(stderr, "capture: fatal\n"); atomic_store(&quit, 1); wyoming_shutdown(); break; }
         if (atomic_exchange(&button_pending, 0)) on_action();      /* SIGUSR2: action button, for tests on the PC */
         if (atomic_exchange(&pair_pending, 0)) on_pair();          /* SIGWINCH: both volume keys held, for tests on the PC */
         if (atomic_exchange(&held_pending, 0) && !on_held(mono_ms() - 1000)) button_event(BUTTON_ACTION, 1);    /* SIGURG: the action button held 1 s, as buttons.c tells it: down a second ago */
@@ -4856,7 +4914,9 @@ static void *capture_thread(void *arg)
             align_ahead();                              /* outside the lock: it takes up to ~0.1 s on an Echo */
             pthread_mutex_lock(&core_lock);
             uint64_t at = cap_clock() - n / 2;
-            if (atomic_load(&streaming) && connected) {
+            /* Keep local wake and stop detection running above. Once the Voice path takes over there
+             * is exactly one sender, with no second pass through the request gain or the replay ring. */
+            if (atomic_load(&streaming) && connected && !wy_call_ready()) {
                 if (!replay_from) {
                     if (!core_local_wake) send_mic(pcm, n / 2, at);     /* -w remote: no ring */
                     else { if (!tx_on) { tx_on = 1; tx_pos = at; } tx_pump(n / 2); }
@@ -4935,7 +4995,7 @@ static void *capture_thread(void *arg)
         }
 
         pthread_mutex_lock(&core_lock);
-        if ((state == LISTENING || state == THINKING) && time(NULL) - state_since > PIPELINE_TIMEOUT) {
+        if (!wy_call_active() && (state == LISTENING || state == THINKING) && time(NULL) - state_since > PIPELINE_TIMEOUT) {
             fprintf(stderr, "pipeline timeout\n");
             req_ending(PLUGIN_REQEND_TIMEOUT);
             core_pipeline_finish();
@@ -4994,6 +5054,7 @@ static void *term_thread(void *arg)
     char c; ssize_t r;
     (void)arg;
     while ((r = read(term_pipe[0], &c, 1)) < 0 && errno == EINTR) ;
+    wyoming_shutdown();
     pf_shutdown();                      /* (the plugin index's thread asks nothing more; a look of its own cancelled) */
     plugin_shutdown(2000);
     term_old(SIGTERM);
@@ -5017,7 +5078,7 @@ int main(int argc, char **argv)
 {
     const char *manifest = NULL, *input = board.keypad; int port = 0, print_mdns = 0, o;
     micgain_init(&mic_gain, MICGAIN_LEVEL);            /* until the protocol has its saved settings (Wyoming: always) */
-    while ((o = getopt(argc, argv, "P:p:n:w:m:b:z:o:a:i:W:G:LEVSTBD")) != -1) switch (o) {
+    while ((o = getopt(argc, argv, "P:p:n:w:m:b:z:o:a:i:W:G:LEVSTBDC")) != -1) switch (o) {
         case 'G': return ring_generate(optarg);     /* root, at the satellite's start (main.sh leds) */
         case 'P': proto = !strcmp(optarg, "wyoming") ? &proto_wyoming : &proto_esphome; break;
         case 'p': port = atoi(optarg); break;
@@ -5036,8 +5097,9 @@ int main(int argc, char **argv)
         case 'S': print_mdns = 1; break;
         case 'B': use_bt = 0; break;
         case 'D': core_duplex = 1; break;
+        case 'C': wy_call_opt = 1; break;
         case 'T': { char tok[160]; sendspin_init(); sendspin_pairing_token(tok, sizeof tok); puts(tok); return 0; }
-        default: fprintf(stderr, "usage: hassmic [-P esphome|wyoming] [-p port] [-n name] [-w local|remote] [-m manifest] [-b input-device] [-z port] [-o port] [-a port] [-i port] [-W port] [-G dir] [-L] [-E] [-V] [-S] [-D]\n"); return 2;
+        default: fprintf(stderr, "usage: hassmic [-P esphome|wyoming] [-p port] [-n name] [-w local|remote] [-m manifest] [-b input-device] [-z port] [-o port] [-a port] [-i port] [-W port] [-G dir] [-L] [-E] [-V] [-S] [-D] [-C]\n"); return 2;
     }
     if (core_duplex && proto != &proto_wyoming) {
         /* ESPHome: Home Assistant's run has finished listening once its reply plays, and the open stream would keep
@@ -5045,14 +5107,18 @@ int main(int argc, char **argv)
         fprintf(stderr, "-D: Wyoming only, ignored\n");
         core_duplex = 0;
     }
+    { char eng[24];                                 /* the settings page's "Home Assistant" engine: as -w remote */
+      if (core_local_wake && !settings_peek("wake_engine", eng, sizeof eng) && !strcmp(eng, "homeassistant")) core_local_wake = 0; }
+    if (!print_mdns && wy_call_opt && (!core_duplex || !core_local_wake || !board.wyoming_call || !callmic_present())) {
+        fprintf(stderr, "-C requires Wyoming -D, local wake and a supported call microphone\n");
+        return 2;
+    }
     core_port = port ? port : proto->port;
     if (!core_name) name_make();
     if (!print_mdns) { char p[300];                 /* names set on the settings page or by NAME before there was one name */
       state_file(p, sizeof p, "name"); if (!unlink(p)) fprintf(stderr, "name: the one set before is gone, this Echo is \"%s\" now\n", core_name);
       state_file(p, sizeof p, "node"); unlink(p); }
     if (!print_mdns) fprintf(stderr, "name: %s (node %s)\n", core_name, core_node_name());
-    { char eng[24];                                 /* the settings page's "Home Assistant" engine: as -w remote */
-      if (core_local_wake && !settings_peek("wake_engine", eng, sizeof eng) && !strcmp(eng, "homeassistant")) core_local_wake = 0; }
     if (print_mdns) { proto->print_mdns(); return 0; }
     clock_log_start();                              /* before any thread: it forks */
     settings_log_early();                           /* the log's words and detail as the owner set them, from the first line on */
@@ -5161,7 +5227,9 @@ int main(int argc, char **argv)
     pthread_create(&cap_t, NULL, capture_thread, NULL);
     pthread_create(&play_t, NULL, playback_thread, NULL);
     pthread_create(&ear_t, NULL, earcon_thread, NULL);
-    { pthread_t vol_t; pthread_create(&vol_t, NULL, volume_led_thread, NULL); pthread_detach(vol_t); }
+    { pthread_t vol_t;
+      if (!pthread_create(&vol_t, NULL, volume_led_thread, NULL)) pthread_detach(vol_t);
+      else if (wy_call_opt) { fprintf(stderr, "-C: no watchdog thread\n"); return 1; } }
 
     static const struct button_handler buttons = { on_action, on_mute, on_volume, on_pair, on_hold, button_event, on_multi, on_held };
     if (buttons_start(input, &buttons) < 0) fprintf(stderr, "buttons: %s not available\n", input);

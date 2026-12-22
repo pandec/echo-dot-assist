@@ -4,6 +4,7 @@
  * two reflections: what Amazon's echo canceller leaves of them on an Echo (earsup.h). */
 #include "resample.h"
 #include "audio.h"
+#include "board.h"
 #include "logread.h"
 #include <math.h>
 #include <pthread.h>
@@ -203,7 +204,7 @@ void      plug_close(void) { s_close(&plug); LOGT(LOG_MUSIC, "audio: plugin stre
 long long bt_queued_us(void) { return s_queued_us(&bt); }
 int       bt_write(const void *data, size_t len) { return s_write(&bt, data, len); }
 void      bt_close(void) { s_close(&bt); }
-int       voip_open(unsigned rate, unsigned channels) { return s_open(&voip, "HASSMIC_VOIP", "/tmp/hassmic_voip.raw", rate, channels); }
+int       voip_open(unsigned rate, unsigned channels, int strict_gen) { (void)strict_gen; return s_open(&voip, "HASSMIC_VOIP", "/tmp/hassmic_voip.raw", rate, channels); }
 long long voip_queued_us(void) { return s_queued_us(&voip); }
 /* $HASSMIC_VOIP_FAIL: while that file exists the Voip stream fails, as a mixer stream can (call.c drops micHfp then) */
 int       voip_write(const void *data, size_t len)
@@ -218,9 +219,17 @@ void      voip_close(void) { s_close(&voip); }
  * While the file $HASSMIC_CALL_CAP_STALL exists, each read waits 1.5 s and brings nothing, as the mixer's does when the
  * stream stalls (audio_mixer.c) */
 static FILE *callcap; static short callblock[800];
+static float callcap_echo_db = -30;
 int  callmic_present(void) { return getenv("HASSMIC_CALL_CAP") != NULL; }
-float callmic_echo_cap(void) { return -30; }             /* (the Dots' measured cap: the tests' micHfp is theirs) */
-int  callmic_open(void) { const char *p = getenv("HASSMIC_CALL_CAP"); if (!callcap && p) callcap = fopen(p, "rb"); return callcap ? 0 : -1; }
+float callmic_echo_cap(void) { return callcap_echo_db; }
+int  callmic_open(int strict_gen)
+{
+    /* Ordinary call fixtures model a Dot. Native Wyoming uses the selected board's actual tuning. */
+    callcap_echo_db = strict_gen ? board.call_echo_cap_db : -30;
+    const char *p = getenv("HASSMIC_CALL_CAP");
+    if (!callcap && p) callcap = fopen(p, "rb");
+    return callcap ? 0 : -1;
+}
 int  callmic_read(const void **data)
 {
     if (!callcap) return -1;

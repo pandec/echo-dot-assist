@@ -26,4 +26,12 @@ int  wy_write(int fd, const char *type, const char *data, const void *payload, s
 /* Flat key lookup good enough for the fixed messages Home Assistant sends. */
 int  wy_json_int(const char *json, const char *key, long *out);
 int  wy_json_str(const char *json, const char *key, char *out, size_t outsz);
+
+/* Optional native audio on an existing local request (proto_wyoming.c). All under core_lock. */
+int  wy_call_offered(void);             /* a local request can still be stopped before the peer answers */
+int  wy_call_active(void);              /* including startup */
+int  wy_call_ready(void);               /* the native sender owns the uplink */
+void wy_call_tick(void);
+void wy_call_end(void);                 /* also invalidates an unused offer */
+int  wy_call_shutdown(void);            /* revoke the link and return the generation to wait for, or 0 */
 #endif

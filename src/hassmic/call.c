@@ -119,9 +119,11 @@ enum { OPUS_APPLICATION_VOIP = 2048, OPUS_SET_BITRATE = 4002, OPUS_SET_COMPLEXIT
 
 static pthread_mutex_t ml = PTHREAD_MUTEX_INITIALIZER;   /* everything below; taken after dropin.c's */
 static pthread_cond_t live_cond = PTHREAD_COND_INITIALIZER;
-static atomic_int running;
+static atomic_int running, mic_running;
+static int player_gen = -1;             /* includes opening and closing, under ml */
 static struct {
     int live, gen, codec, who;          /* who: whose call (call.h's claim) */
+    int failed, flags;                  /* Wyoming: end on failure, apply listening with the matching frame */
     void (*send)(const uint8_t *, size_t, uint32_t, void *); void *arg;
     uint32_t tx_seq;
     struct call_stats st;
@@ -158,6 +160,11 @@ static unsigned jb_epoch;                                /* one more at each new
 static long long resync_said; static unsigned resync_unsaid, resync_calls;
 static struct { long long t; float db; } ref[REF_N];
 static unsigned ref_n;
+/* The Wyoming peer sends synthetic speech, without a remote room's noise. The native canceller can
+ * still return a loud copy. Keep a 4 kHz reference in memory only, on the same clock as the levels. */
+#define WY_STEP 4
+#define WY_N (FRAME / WY_STEP)
+static int16_t wy_ref[REF_N][WY_N];
 static float far_floor;                 /* the quietest the far end has played lately (ml): drops at once, rises 1.5 dB/s */
 static atomic_int src_hfp;              /* the call running now sends micHfp (callmic_thread), not micAsr */
 static atomic_int voip_gen = -1;        /* the call whose Voip stream is open (call mode on): the playout's */
@@ -210,7 +217,7 @@ static int call_topic(void) { int w = call_claimed(); return w == CALL_HFP ? LOG
 
 
 
-static int call_gen_is(int gen)
+int call_gen_is(int gen)
 {
     pthread_mutex_lock(&ml);
     int r = m.live && m.gen == gen;
@@ -221,8 +228,10 @@ static int call_gen_is(int gen)
 int call_begin(int who, int codec, void (*send)(const uint8_t *, size_t, uint32_t, void *), void *arg)
 {
     if (who == CALL_NOBODY || call_claimed() != who || (codec != CALL_CODEC_OPUS && codec != CALL_CODEC_PCM)) return -1;    /* (media only for the call that has the claim) */
+    if (who == CALL_WYOMING && (codec != CALL_CODEC_PCM || !atomic_load(&mic_running) || !callmic_present())) return -1;
     pthread_mutex_lock(&ml);
     m.gen++; m.live = 1; m.send = send; m.arg = arg; m.tx_seq = 0; m.codec = codec; m.who = who;
+    m.failed = m.flags = 0;
     resync_said = 0; resync_unsaid = 0; resync_calls = 0;
     memset(&m.st, 0, sizeof m.st); m.arr_at = 0; play_next = 0;
     memset(jb, 0, sizeof jb); jb_any = 0; jump_n = 0; ref_n = 0; memset(ref, 0, sizeof ref);
@@ -232,13 +241,51 @@ int call_begin(int who, int codec, void (*send)(const uint8_t *, size_t, uint32_
     return gen;
 }
 
+static void media_failed(int gen)
+{
+    pthread_mutex_lock(&ml);
+    if (m.live && m.gen == gen && m.who == CALL_WYOMING) m.failed = 1;
+    pthread_mutex_unlock(&ml);
+}
+
+int call_wyoming_status(int gen)
+{
+    pthread_mutex_lock(&ml);
+    int r = m.live && m.gen == gen && m.who == CALL_WYOMING && !m.failed ? m.flags : -1;
+    pthread_mutex_unlock(&ml);
+    return r;
+}
+
+void call_wyoming_clear(int gen)
+{
+    pthread_mutex_lock(&ml);
+    if (m.live && m.gen == gen && m.who == CALL_WYOMING) {
+        memset(jb, 0, sizeof jb);
+        jb_any = 0; jb_epoch++;
+    }
+    pthread_mutex_unlock(&ml);
+}
+
+void call_wait_closed(int gen)
+{
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += 2;
+    pthread_mutex_lock(&ml);
+    while (player_gen == gen)
+        if (pthread_cond_timedwait(&live_cond, &ml, &until)) break;
+    pthread_mutex_unlock(&ml);
+}
+
 static float pow_db(double p, unsigned n) { return n ? (float)(10 * log10(p / n + 1e-10)) : -100; }
 
 void call_end(int gen)
 {
     unsigned resyncs = 0; int was = 0;
     pthread_mutex_lock(&ml);
-    if (m.live && m.gen == gen) { m.live = 0; m.gen++; m.send = NULL; pthread_cond_broadcast(&live_cond); resyncs = resync_calls; was = 1; }
+    if (m.live && m.gen == gen) {
+        if (m.who == CALL_WYOMING) memset(wy_ref, 0, sizeof wy_ref);
+        m.live = 0; m.gen++; m.send = NULL; pthread_cond_broadcast(&live_cond); resyncs = resync_calls; was = 1;
+    }
     pthread_mutex_unlock(&ml);
     if (resyncs > 1) LOGT(call_topic(), "call: the far side's frames were numbered anew %u times in this call\n", resyncs);
     if (!was) return;
@@ -337,6 +384,58 @@ static int far_voice(float db, float floor)     /* a level of the far end that i
     return db > FAR_DB && db > floor + FAR_OVER_DB;
 }
 
+static void wy_reduce(int16_t *out, const int16_t *in, int n)
+{
+    for (int i = 0; i < n; i++, in += WY_STEP)
+        out[i] = (int16_t)((in[0] + in[1] + in[2] + in[3]) / WY_STEP);
+}
+
+static int wy_match(const int16_t *pcm, int count, const int16_t *history, int n)
+{
+    int16_t x[WY_N];
+    wy_reduce(x, pcm, count);
+    int64_t xx = 0, yy = 0;
+    for (int i = 0; i < count; i++) { xx += x[i] * x[i]; yy += history[i] * history[i]; }
+    if (!xx) return 0;
+    for (int i = 0; i <= n - count; i++) {
+        if (i) {
+            int a = history[i - 1], b = history[i + count - 1];
+            yy += b * b - a * a;
+        }
+        if (!yy) continue;
+        int64_t xy = 0;
+        for (int j = 0; j < count; j++) xy += x[j] * history[i + j];
+        if ((double)xy * xy >= 0.5 * (double)xx * yy) return 1;
+    }
+    return 0;
+}
+
+/* Only for a possible interruption. A delayed or inverted copy of what actually went to the player
+ * must not open the gate just because the Voice AGC made it loud. Search across frame boundaries,
+ * up to ECHO_MS. Copy under ml, then do the bounded correlation outside it. A match explains at
+ * least half of this frame's energy. A stronger, independent talker can still interrupt. */
+static int wy_echo(int gen, const int16_t *pcm, long long now)
+{
+    int16_t history[(ECHO_MS / 20 + 2) * WY_N];
+    int n = 0;
+    pthread_mutex_lock(&ml);
+    if (m.live && m.gen == gen) {
+        for (int ago = ECHO_MS / 20 + 2; ago > 0; ago--) {
+            unsigned k = (ref_n - ago) % REF_N;
+            if (!ref[k].t || ref[k].t > now || now - ref[k].t >= ECHO_MS + 20) continue;
+            memcpy(history + n, wy_ref[k], sizeof wy_ref[k]);
+            n += WY_N;
+        }
+    }
+    pthread_mutex_unlock(&ml);
+    if (n < WY_N) return 0;
+    /* A delay is not necessarily a multiple of four input samples. Shift the incoming frame,
+     * leaving off its last partial group, to cover every phase without storing four references. */
+    for (int phase = 0; phase < WY_STEP; phase++)
+        if (wy_match(pcm + phase, WY_N - !!phase, history, n)) return 1;
+    return 0;
+}
+
 float call_far_level(void)
 {
     pthread_mutex_lock(&ml);
@@ -353,21 +452,25 @@ int call_far_talking(void)
     return r;
 }
 
-static void send_frame_locked(const int16_t *pcm, int own, int hfp);
+static void send_frame_locked(int gen, const int16_t *pcm, int own, int hfp);
 
-static void send_frame(const int16_t *pcm, int own, int hfp)
+static void send_frame(int gen, const int16_t *pcm, int own, int hfp)
 {
     pthread_mutex_lock(&tx_mu);
-    send_frame_locked(pcm, own, hfp);
+    send_frame_locked(gen, pcm, own, hfp);
     pthread_mutex_unlock(&tx_mu);
 }
 
-static void send_frame_locked(const int16_t *pcm, int own, int hfp)
+static void send_frame_locked(int gen, const int16_t *pcm, int own, int hfp)
 {
-    uint8_t op[MAXPKT]; int gen, codec; void (*send)(const uint8_t *, size_t, uint32_t, void *); void *arg;
+    uint8_t op[MAXPKT]; int codec; void (*send)(const uint8_t *, size_t, uint32_t, void *); void *arg;
     pthread_mutex_lock(&ml);
-    if (!m.live || !m.send) { pthread_mutex_unlock(&ml); return; }
-    gen = m.gen; send = m.send; arg = m.arg; codec = m.codec;
+    /* A blocked read or sender can outlive its owner. Never assign its samples to the next request or call. */
+    int wy = m.who == CALL_WYOMING;
+    if (!m.live || m.gen != gen || !m.send || (wy && (!hfp || m.failed || atomic_load(&voip_gen) != gen))) {
+        pthread_mutex_unlock(&ml); return;
+    }
+    send = m.send; arg = m.arg; codec = m.codec;
     float far = far_db(now_ms()), ffloor = far_floor;
     uint32_t seq = m.tx_seq++;
     pthread_mutex_unlock(&ml);
@@ -410,13 +513,20 @@ static void send_frame_locked(const int16_t *pcm, int own, int hfp)
     if (es_c > es_max) es_c = es_max;
     int dt_need = tuned ? DOUBLE_TALK_N_HFP : DOUBLE_TALK_N;
     far_hold = far > far_hold - fall ? far : far_hold - fall;
-    farend = far_voice(far_hold, ffloor);
+    farend = wy ? far_hold > FAR_DB : far_voice(far_hold, ffloor);
     if (hfp && farend && hfp_warm < HFP_WARMUP_MS / 20) hfp_warm++;
     int over = farend && lv >= far_hold + es_c + DOUBLE_TALK_DB;
+    /* On the uncapped Voice path, learning a loud talker's first frame as echo raises the threshold above
+     * the rest of the word. Freeze the estimate during a possible interruption, including its first frames. */
+    int candidate = wy && !own && over && lv > floor_db + NEAR_DB && lv > NEAR_MIN_HFP_DB;
+    if (wy) over = candidate && !wy_echo(gen, f, now);
     dt_n = over ? dt_n + 1 : 0;
-    if (farend && !own && dt_n < dt_need) {             /* echo, as far as we can tell (not our own sounds): its peak */
+    if (farend && !own && !candidate && dt_n < dt_need) {
         float x = lv - far_hold;
-        es_c = x > es_c ? x : es_c - 0.04f;
+        /* A rising local voice can stay below the double-talk margin on every frame.
+         * On Wyoming, only a match to the speaker can raise the echo estimate. */
+        if (x <= es_c) es_c -= 0.04f;
+        else if (!wy || wy_echo(gen, f, now)) es_c = x;
         if (es_c < -60) es_c = -60;
         if (es_c > es_max) es_c = es_max;
     }
@@ -426,7 +536,7 @@ static void send_frame_locked(const int16_t *pcm, int own, int hfp)
      * while the far end played (the first try), the gain lifted the room in its pauses from -72 to -48 dBFS while the
      * rest went out at -70: hiss that came and went with every sentence of the other side (2026-10-08) */
     if (own) target = powf(10, SUPPRESS_OWN_DB / 20);
-    else if (!near && (farend || now >= near_until)) target = powf(10, (hfp ? SUPPRESS_HFP_DB : SUPPRESS_DB) / 20);
+    else if (!near && (farend || now >= near_until)) target = powf(10, (hfp && !(wy && farend) ? SUPPRESS_HFP_DB : SUPPRESS_DB) / 20);
     /* the gain first: after the ducking it would give the 25 dB back (+24 dB at micAsr's level, measured).  The call
      * pipeline has its own AGC */
     gain.hold = own || farend;                          /* the talker's level is learnt while the other side is quiet */
@@ -444,11 +554,19 @@ static void send_frame_locked(const int16_t *pcm, int own, int hfp)
         pthread_mutex_unlock(&sl);
     }
     int want = now < near_until;
-    if (want != listen_on && now - listen_at >= 250) { listen_on = want; listen_at = now; core_call_listen(want); }
+    if (want != listen_on && now - listen_at >= 250) {
+        listen_on = want; listen_at = now;
+        if (!wy) core_call_listen(want);
+    }
+    if (wy) {
+        pthread_mutex_lock(&ml);
+        if (m.live && m.gen == gen) m.flags = (listen_on ? CALL_LISTEN : 0) | (near ? CALL_NEAR : 0);
+        pthread_mutex_unlock(&ml);
+    }
     /* HASSMIC_DROPIN_TRACE=<file>: the gate's inputs and decisions per frame, for tuning on a device (export it in
      * hassmic.conf): ms, mic dB, far dB, echo estimate, floor, this side talks, own sound, double talk run, gate, gain,
      * the call pipeline's microphone (1) or micAsr (0) */
-    { static FILE *tr; if (!tr && getenv("HASSMIC_DROPIN_TRACE")) tr = fopen(getenv("HASSMIC_DROPIN_TRACE"), "w");
+    if (!wy) { static FILE *tr; if (!tr && getenv("HASSMIC_DROPIN_TRACE")) tr = fopen(getenv("HASSMIC_DROPIN_TRACE"), "w");
       if (tr) { fprintf(tr, "%lld %.1f %.1f %.1f %.1f %d %d %d %.2f %.1f %d\n", now, lv, far, es_c, floor_db, near, own, dt_n, target, hfp ? 0.0f : gain.gain_db, hfp); fflush(tr); } }
     /* PCM: the samples as they are in memory, which is s16le on every Echo (ARMv7 little-endian) and on the PC */
     if (codec == CALL_CODEC_PCM) { send((const uint8_t *)f, sizeof f, seq, arg); return; }
@@ -469,7 +587,7 @@ void call_mic(const int16_t *pcm, size_t n, int own)
     while (n) {
         size_t k = FRAME - mic_n < n ? FRAME - mic_n : n;
         memcpy(mic + mic_n, pcm, k * 2); mic_n += k; pcm += k; n -= k;
-        if (mic_n == FRAME) { send_frame(mic, own, 0); mic_n = 0; }
+        if (mic_n == FRAME) { send_frame(gen, mic, own, 0); mic_n = 0; }
     }
 }
 
@@ -488,13 +606,14 @@ static void *callmic_thread(void *arg)
     for (;;) {
         pthread_mutex_lock(&ml);
         while (!m.live) pthread_cond_wait(&live_cond, &ml);
-        int gen = m.gen;
+        int gen = m.gen, wy = m.who == CALL_WYOMING;
         pthread_mutex_unlock(&ml);
-        if (!callmic_present()) { wait_call_over(gen); continue; }
+        if (!callmic_present()) { if (wy) media_failed(gen); wait_call_over(gen); continue; }
         long long t0 = now_ms();
         while (atomic_load(&voip_gen) != gen && call_gen_is(gen) && now_ms() - t0 < 1500) usleep(10000);
         if (!call_gen_is(gen)) continue;
-        if (atomic_load(&voip_gen) != gen || callmic_open()) {
+        if (atomic_load(&voip_gen) != gen || callmic_open(wy ? gen : 0)) {
+            if (wy) { media_failed(gen); wait_call_over(gen); continue; }
             fprintf(stderr, "call: no call microphone (%s), the assistant's for this call\n", atomic_load(&voip_gen) != gen ? "no call mode" : "micHfp does not open");
             wait_call_over(gen); continue;
         }
@@ -507,6 +626,8 @@ static void *callmic_thread(void *arg)
              * without our gain.  The playout also clears voip_gen as a call ends: not this, then */
             if (atomic_load(&voip_gen) != gen) { if (call_gen_is(gen)) why = "call mode ended"; break; }
             const void *d; int n = callmic_read(&d);
+            if (!call_gen_is(gen) || atomic_load(&voip_gen) != gen) break;
+            if (wy && n <= 0) { media_failed(gen); break; }
             if (n < 0) { why = "micHfp is gone"; break; }
             if (n == 0) {                               /* the capture thread's micAsr has filled in since HFP_STALE_MS */
                 if (!empty) fprintf(stderr, "call: micHfp stalls, the assistant's microphone meanwhile\n");
@@ -517,10 +638,11 @@ static void *callmic_thread(void *arg)
             if (empty) fprintf(stderr, "call: micHfp is back\n");
             empty = 0; atomic_store(&hfp_at, now_ms());
             const int16_t *p = d; int own = core_own_sound(), muted = core_muted();
-            for (int i = 0; i < n / 2; i++) { f[fn++] = muted ? 0 : p[i]; if (fn == FRAME) { send_frame(f, own, 1); fn = 0; } }
+            for (int i = 0; i < n / 2; i++) { f[fn++] = muted ? 0 : p[i]; if (fn == FRAME) { send_frame(gen, f, own, 1); fn = 0; } }
         }
         atomic_store(&src_hfp, 0);
         callmic_close();
+        if (wy) { media_failed(gen); wait_call_over(gen); continue; }
         if (why) { fprintf(stderr, "call: %s: the assistant's microphone for the rest of this call\n", why); wait_call_over(gen); }
     }
     return NULL;
@@ -537,21 +659,28 @@ static void *playout(void *arg)
         pthread_mutex_lock(&ml);
         while (!m.live) pthread_cond_wait(&live_cond, &ml);
         int gen = m.gen, pcm_codec = m.codec == CALL_CODEC_PCM; long long t0 = now_ms(); unsigned epoch = jb_epoch;
+        int wy = m.who == CALL_WYOMING;
+        player_gen = gen;
         far_floor = -70;
         pthread_mutex_unlock(&ml);
-        int e = 0, open = voip_open(RATE, 1) == 0, started = 0, missing = 0, skipped = 0, stretched = 0;
+        int e = 0, open = voip_open(RATE, 1, wy ? gen : 0) == 0, started = 0, missing = 0, skipped = 0, stretched = 0;
         OpusDecoder *dec = pcm_codec ? NULL : opus_decoder_create(RATE, 1, &e);
         int16_t last[FRAME]; float fade = 0;           /* PCM: the frame played last, and its level for a concealment */
-        if (!open) fprintf(stderr, "call: cannot open the Voip stream\n");
+        if (!open) { fprintf(stderr, "call: cannot open the Voip stream\n"); media_failed(gen); }
         else atomic_store(&voip_gen, gen);              /* call mode on: callmic_thread may open micHfp */
         if (!dec && !pcm_codec) fprintf(stderr, "call: no Opus decoder (%d)\n", e);
         memset(last, 0, sizeof last);
         uint32_t next = 0;
         for (;;) {
             uint8_t pkt[SLOT_MAX]; int len = 0, fec = 0; int16_t pcm[FRAME];
-            while (open && voip_queued_us() > QUEUE_US) usleep(4000);
+            long long wait = now_ms();
+            while (open && voip_queued_us() > QUEUE_US && call_gen_is(gen)) {
+                if (wy && now_ms() - wait > 1000) { media_failed(gen); break; }
+                usleep(4000);
+            }
             pthread_mutex_lock(&ml);
             if (!m.live || m.gen != gen) { pthread_mutex_unlock(&ml); break; }
+            if (m.failed) { pthread_mutex_unlock(&ml); wait_call_over(gen); break; }
             if (epoch != jb_epoch) { epoch = jb_epoch; started = 0; t0 = now_ms(); }    /* numbered anew (call_rx): from its first frame */
             if (!started && jb_any && (jb_hi - jb_lo >= PREBUF - 1 || now_ms() - t0 > 300)) { started = 1; next = jb_lo; }
             if (started && (int32_t)(jb_hi - next) > MAXBUF) { next = jb_hi - (PREBUF - 1); skipped++; }
@@ -569,7 +698,7 @@ static void *playout(void *arg)
             pthread_mutex_unlock(&ml);
             int got = 0;
             if (pcm_codec && len == CALL_PCM_BYTES) { memcpy(pcm, pkt, sizeof pcm); memcpy(last, pcm, sizeof last); fade = 1; got = FRAME; }
-            else if (pcm_codec && started && missing < PLC_FRAMES) {
+            else if (pcm_codec && !wy && started && missing < PLC_FRAMES) {
                 /* the last frame again, its level falling from where the one before left it to PCM_FADE of that */
                 float to = fade * PCM_FADE;
                 for (int i = 0; i < FRAME; i++) pcm[i] = (int16_t)(last[i] * (fade + (to - fade) * (float)i / FRAME));
@@ -581,15 +710,19 @@ static void *playout(void *arg)
             if (got != FRAME) memset(pcm, 0, sizeof pcm);
             long long q = open ? voip_queued_us() : 0;
             if (open && voip_write(pcm, sizeof pcm) < 0) {
+                media_failed(gen);
                 fprintf(stderr, "call: the Voip stream failed\n"); voip_close(); open = 0;
                 atomic_store(&voip_gen, -1);            /* call mode off: callmic_thread leaves micHfp */
             }
             if (!open) usleep(20000);
             pthread_mutex_lock(&ml);
+            if (!m.live || m.gen != gen) { pthread_mutex_unlock(&ml); break; }
             /* what plays, for the echo suppressor: nothing once the Voip stream failed, or the far end's voice, no longer
              * heard here, would duck this side's mic for the rest of the call */
             float pdb = open ? level_db(pcm, FRAME) : -100;
-            ref[ref_n++ % REF_N].t = now_ms() + q / 1000; ref[(ref_n - 1) % REF_N].db = pdb;   /* when it plays */
+            unsigned k = ref_n++ % REF_N;
+            ref[k].t = now_ms() + q / 1000; ref[k].db = pdb;   /* when it plays */
+            if (wy && open) wy_reduce(wy_ref[k], pcm, WY_N);
             if (open) far_floor = pdb < far_floor ? (pdb > -90 ? pdb : -90) : far_floor + 0.03f;
             pthread_mutex_unlock(&ml);
         }
@@ -597,6 +730,7 @@ static void *playout(void *arg)
                                           skipped, MAXBUF * 20, stretched);
         atomic_store(&voip_gen, -1);
         if (open) voip_close();
+        pthread_mutex_lock(&ml); player_gen = -1; pthread_cond_broadcast(&live_cond); pthread_mutex_unlock(&ml);
         if (dec) opus_decoder_destroy(dec);
     }
     return NULL;
@@ -608,7 +742,7 @@ int call_start(void)
     if (atomic_exchange(&running, 1)) return 0;
     if (pthread_create(&t, NULL, playout, NULL)) { atomic_store(&running, 0); return -1; }
     pthread_detach(t);
-    if (!pthread_create(&t, NULL, callmic_thread, NULL)) pthread_detach(t);
+    if (!pthread_create(&t, NULL, callmic_thread, NULL)) { pthread_detach(t); atomic_store(&mic_running, 1); }
     else fprintf(stderr, "call: no call microphone thread, the assistant's microphone\n");
     return 0;
 }

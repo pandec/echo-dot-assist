@@ -16,6 +16,7 @@
  *    (getAspPipelineType in the HAL); HOTWORD itself is not reachable from OpenSL ES. */
 #include "resample.h"
 #include "audio.h"
+#include "call.h"
 #include "core.h"
 #include "afe_parcel.h"
 #include "board.h"
@@ -1225,7 +1226,7 @@ void      plug_close(void) { s_close(&plug, 0); }
  *    here (cap_open: the firmware's AudioRecord, or Android 9's preset 6).
  *    Where HOTWORD cannot be had the one recorder changes source for the call and its blocks go to both: the wake
  *    word and a request during the call hear the call's path then. */
-static int phone_state(int mode);
+static int phone_state(int mode, int strict);
 static int voip_moded;                  /* voip_open set the mode (mode_mu) */
 /* The phone state is set from the playout thread (voip_open/_close) and settled from mode_watch's: one at a time,
  * so a late settle never sends MODE_NORMAL into a call that has just set MODE_IN_COMMUNICATION */
@@ -1233,7 +1234,7 @@ static pthread_mutex_t mode_mu = PTHREAD_MUTEX_INITIALIZER;
 static atomic_int mode_settled; static atomic_llong mode_tried;
 static void mode_back(void)             /* mode_mu held: MODE_NORMAL after a call; failed, mode_settle_once tries again */
 {
-    if (phone_state(0) != 0) { atomic_store(&mode_settled, 0); atomic_store(&mode_tried, 0); }
+    if (phone_state(0, 0) != 0) { atomic_store(&mode_settled, 0); atomic_store(&mode_tried, 0); }
     voip_moded = 0;
 }
 
@@ -1242,11 +1243,14 @@ static pthread_once_t mode_path_once = PTHREAD_ONCE_INIT;
 static void mode_path_init(void) { const char *d = getenv("HASSMIC_STATE"); snprintf(mode_path, sizeof mode_path, "%s/call-mode", d ? d : "/data/local/hassmic/state"); }
 static const char *mode_mark(void) { pthread_once(&mode_path_once, mode_path_init); return mode_path; }   /* (two threads ask) */
 
-static int phone_state(int mode)        /* AUDIO_MODE_NORMAL 0, AUDIO_MODE_IN_COMMUNICATION 3; the status, -1000 none */
+static int phone_state(int mode, int strict)        /* AUDIO_MODE_NORMAL 0, AUDIO_MODE_IN_COMMUNICATION 3; the status, -1000 none */
 {
     struct afe_call c; char out[256]; uint32_t w[2];
     /* the mark before the mode (a run that dies in between still finds it), gone again if the mode did not take */
-    if (mode && statefile_write(mode_mark(), 0666, "3\n", 2)) fprintf(stderr, "audio: cannot write %s\n", mode_mark());
+    if (mode && statefile_write(mode_mark(), 0666, "3\n", 2)) {
+        fprintf(stderr, "audio: cannot write %s\n", mode_mark());
+        if (strict) return -1;                         /* no crash recovery mark, no change of mode */
+    }
     tx_init();
     svc_call_start(&c, "media.audio_policy", a9 ? "4" : "3");
     if (svc_i32(&c, mode)) { if (mode) unlink(mode_mark()); return -1000; }   /* (the mark only for a mode that took) */
@@ -1276,7 +1280,7 @@ static void mode_settle_once(void)
         if (access(mode_mark(), F_OK)) atomic_store(&mode_settled, 1);
         else {
             if (atomic_load(&mode_wait) == 10000) fprintf(stderr, "audio: call mode left on (a run that ended in a call, or a failed reset)\n");
-            if (phone_state(0) == 0) { atomic_store(&mode_settled, 1); atomic_store(&mode_wait, 10000); }
+            if (phone_state(0, 0) == 0) { atomic_store(&mode_settled, 1); atomic_store(&mode_wait, 10000); }
             else if (atomic_load(&mode_wait) < 600000) atomic_store(&mode_wait, atomic_load(&mode_wait) * 2);
         }
     }
@@ -1292,7 +1296,7 @@ static void mode_watch_start(void) { pthread_once(&mode_watch_once, mode_watch_g
 /* the call's audio the stock way: wherever this model has Amazon's call processing */
 static int call_stock(void) { return callmic_present(); }
 
-int voip_open(unsigned rate, unsigned channels)
+int voip_open(unsigned rate, unsigned channels, int strict_gen)
 {
     /* Not while the Echo plays on a Bluetooth speaker (audio_a2dp_route): in a call AOSP's policy never routes the
      * phone strategy to A2DP, and the call would leave the speaker (on the Echo Input, which has none of its own, for a
@@ -1300,8 +1304,18 @@ int voip_open(unsigned rate, unsigned channels)
      * as the call's stream opens and kept for the call: a speaker that comes or goes during it moves nothing */
     int stock = call_stock() && !atomic_load(&a2dp_out);
     pthread_mutex_lock(&mode_mu);
-    if (stock && !voip_moded) { int st = phone_state(3); if (st == 0 || st == -1000) voip_moded = 1; }
-    else if (!stock && voip_moded) mode_back();
+    int st = -1;
+    if (stock && !voip_moded && (!strict_gen || call_gen_is(strict_gen))) {
+        st = phone_state(3, strict_gen != 0);
+        if (st == 0 || st == -1000) voip_moded = 1;
+    } else if (!stock && voip_moded) mode_back();
+    /* A Wyoming request must never silently use the ordinary route. An unread reply can still have
+     * changed the mode. Undo that change, as on failure to open the player. */
+    if (strict_gen && (st || !call_gen_is(strict_gen))) {
+        if (voip_moded) mode_back();
+        pthread_mutex_unlock(&mode_mu);
+        return -1;
+    }
     pthread_mutex_unlock(&mode_mu);
     /* The music stream, not stock's voice stream: Fire OS gives both one index, but not one curve (the Show 5's
      * "dumpsys media.audio_policy", 2026-11-26: speaker VOICE_CALL -24..0 dB over the index, MUSIC -58..0), so at a low
@@ -1408,6 +1422,7 @@ static int crec_open(void)
 
 /* the call's recorder is closed by its owner (callmic_close) or by the capture thread giving up on it: one at a time */
 static pthread_mutex_t crec_mu = PTHREAD_MUTEX_INITIALIZER;
+static int cm_strict;                          /* call microphone thread only */
 
 /* the capture thread (cap_open): HOTWORD keeps being refused beside the call's recorder.  As where HOTWORD is not to be
  * had: the call's recorder goes and the one recorder switches to VOICE_COMMUNICATION, its blocks to both (cm_feed);
@@ -1425,24 +1440,39 @@ static void beside_giveup(void)
     atomic_store(&beside_fails, 0);
 }
 
-int callmic_open(void)
+int callmic_open(int strict_gen)
 {
     if (!board.call_mic) return -1;
+    cm_strict = strict_gen != 0;
     pthread_once(&cm_once, cm_init);
     pthread_mutex_lock(&cm_lock); cm_on = 1; cm_w = cm_r = 0; pthread_mutex_unlock(&cm_lock);
     /* the assistant's to HOTWORD for the call (the capture thread switches at its next read), then the call's beside */
     atomic_store(&hot_for_call, 1);
-    for (int i = 0; i < 100 && want_hot() && atomic_load(&cap_now) != SRC_HOT; i++) usleep(20000);
+    for (int i = 0; i < 100 && want_hot() && atomic_load(&cap_now) != SRC_HOT; i++) {
+        if (strict_gen && !call_gen_is(strict_gen)) { callmic_close(); return -1; }
+        usleep(20000);
+    }
+    if (strict_gen && !call_gen_is(strict_gen)) { callmic_close(); return -1; }
     if (atomic_load(&cap_now) == SRC_HOT) {
         if (crec_open() == 0) {
             /* a recorder the policy refused starts and delivers nothing: wait for its first block */
-            for (int i = 0; i < 50; i++) { pthread_mutex_lock(&cm_lock); unsigned w = cm_w; pthread_mutex_unlock(&cm_lock); if (w) break; usleep(20000); }
+            for (int i = 0; i < 50; i++) {
+                pthread_mutex_lock(&cm_lock); unsigned w = cm_w; pthread_mutex_unlock(&cm_lock);
+                if (w || (strict_gen && !call_gen_is(strict_gen))) break;
+                usleep(20000);
+            }
             pthread_mutex_lock(&cm_lock); unsigned w = cm_w; pthread_mutex_unlock(&cm_lock);
-            if (w) { atomic_store(&beside_fails, 0); atomic_store(&cm_beside, 1); fprintf(stderr, "audio: call capture VOICE_COMMUNICATION beside HOTWORD\n"); return 0; }
+            if (w && (!strict_gen || call_gen_is(strict_gen))) {
+                atomic_store(&beside_fails, 0); atomic_store(&cm_beside, 1);
+                fprintf(stderr, "audio: call capture VOICE_COMMUNICATION beside HOTWORD\n");
+                return 0;
+            }
             crec_close();
         }
-        fprintf(stderr, "audio: no VOICE_COMMUNICATION capture beside HOTWORD: the one capture switches for the call\n");
+        if (!strict_gen) fprintf(stderr, "audio: no VOICE_COMMUNICATION capture beside HOTWORD: the one capture switches for the call\n");
     }
+    /* Keep local wake on its usual pipeline. A refused second recorder ends this extension. */
+    if (strict_gen) { callmic_close(); return -1; }
     atomic_store(&cap_want, SRC_CALL);
     for (int i = 0; i < 100 && atomic_load(&cap_now) != SRC_CALL && atomic_load(&cap_want) == SRC_CALL; i++) usleep(20000);
     if (atomic_load(&cap_now) != SRC_CALL) {         /* refused (cap_read went back), or the capture thread is not reading */
@@ -1454,13 +1484,17 @@ int callmic_open(void)
     return 0;
 }
 
-static int cm_live(void) { return cm_on && (atomic_load(&cm_beside) || atomic_load(&cap_want) == SRC_CALL); }
+static int cm_live(void)
+{
+    if (cm_strict) return cm_on && atomic_load(&cm_beside) && atomic_load(&cap_now) == SRC_HOT && !atomic_load(&a2dp_out);
+    return cm_on && (atomic_load(&cm_beside) || atomic_load(&cap_want) == SRC_CALL);
+}
 
 int callmic_read(const void **data)
 {
     static short out[CM_BLOCK];
     pthread_once(&cm_once, cm_init);
-    struct timespec ts; cm_deadline(&ts, 1500);
+    struct timespec ts; cm_deadline(&ts, cm_strict ? 500 : 1500);
     int rc = 0;
     pthread_mutex_lock(&cm_lock);
     while (cm_live() && cm_w - cm_r < CM_BLOCK && rc != ETIMEDOUT) rc = pthread_cond_timedwait(&cm_cond, &cm_lock, &ts);

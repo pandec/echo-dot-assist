@@ -50,6 +50,10 @@ rules. `DEVICE` picks one (default `donut`). The adb scripts check it against th
 
 ## Build and test
 
+For a daemon-only build on macOS, use the Darwin x86_64 NDK r21e (Rosetta on Apple Silicon).
+Run `make DEVICE=cronos STUBS=1 NDK=/absolute/path/to/android-ndk-r21e build/cronos/hassmic`.
+Use Linux for the file-backed simulator and protocol tests.
+
 Device binaries need the NDK and the unpacked firmware in `firmware/<codename>/` (the model's install page, steps 1–2, e.g. `devices/donut/README.md`), or
 `STUBS=1` instead of the firmware (below). Without the NDK only the host targets build. A model with the Thread radio
 (device.mk `THREAD := 1`, the Echo 4) also builds our border router, upstream's ot-br-posix, with cmake and ninja from
