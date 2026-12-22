@@ -1,4 +1,4 @@
-/* Native Wyoming on cronos. Use the built-in media output and a separate call microphone.
+/* Native Wyoming on cronos. Use the built-in media output with the selected microphone.
  * Count returned slots only. A silent padding slot is not evidence that a reply played. */
 #ifndef HASSMIC_WY_VOICE_H
 #define HASSMIC_WY_VOICE_H
@@ -7,9 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-static inline int wy_media_allowed(int call_mic, int a2dp, int settled, int phone_mode)
+static inline int wy_media_allowed(int have_mic, int a2dp, int settled, int phone_mode)
 {
-    return call_mic && !a2dp && settled && !phone_mode;
+    return have_mic && !a2dp && settled && !phone_mode;
 }
 
 struct wy_meter { int peak; long long nonzero; };

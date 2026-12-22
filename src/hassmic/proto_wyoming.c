@@ -98,7 +98,7 @@ int wy_call_shutdown(void)
     return gen;
 }
 
-/* A dead recorder must not silently switch back to micAsr. The watchdog also runs when capture stalls. */
+/* A dead recorder must not silently switch sources. The watchdog also runs when capture stalls. */
 void wy_call_tick(void)
 {
     if (!wc.gen) return;

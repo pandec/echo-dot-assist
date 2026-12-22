@@ -79,7 +79,7 @@ int  audio_a2dp_aipc(void);
  * mode 1": the canceller tuned for calls, noise dependent volume), which takes 10 dB more of the far end out of micAsr
  * than the TTS stream gets (2026-10-08, biscuit: the same speech at -48 dBFS in micRaw left -60..-66 dBFS in micAsr on
  * Voip, -45..-58 on TTS, over a -72 floor).  Like the music stream otherwise; voip_queued_us is what has not played. */
-/* strict_gen: 0 for ordinary calls. Wyoming keeps the media route, requires dual capture and cancels setup on revocation. */
+/* strict_gen: 0 for ordinary calls. Wyoming keeps the media route, uses the selected microphone and cancels setup on revocation. */
 int       voip_open(unsigned rate, unsigned channels, int strict_gen);
 /* A call's own microphone (call.c): on the Dots the mixer's micHfp, which carries Amazon's "Voice" pipeline while the
  * front end is in call mode (a Voip stream open; AFE.cfg: VoIP echo canceller, residual echo suppressor, noise

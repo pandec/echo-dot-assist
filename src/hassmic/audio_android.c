@@ -1321,11 +1321,11 @@ static int call_stock(void) { return callmic_present(); }
 int voip_open(unsigned rate, unsigned channels, int strict_gen)
 {
     /* On cronos both MEDIA and VOICE were silent in MODE_IN_COMMUNICATION, even with
-     * nonzero samples reaching Fire OS. Keep the wake chime's media route. Source 7
-     * still selects the separate Voice capture pipeline. Never borrow another call's mode. */
+     * nonzero samples reaching Fire OS. Keep the wake chime's media route. With -A,
+     * keep the existing ASR recorder. Otherwise source 7 selects the Voice pipeline. Never borrow another call's mode. */
     if (strict_gen) {
         pthread_mutex_lock(&mode_mu);
-        int available = wy_media_allowed(call_stock(), atomic_load(&a2dp_out), atomic_load(&mode_settled), voip_moded);
+        int available = wy_media_allowed(call_wyoming_asr || call_stock(), atomic_load(&a2dp_out), atomic_load(&mode_settled), voip_moded);
         pthread_mutex_unlock(&mode_mu);
         if (!available || !call_gen_is(strict_gen)) return -1;
         if (s_open(&voip, rate, channels, strict_gen) < 0) return -1;

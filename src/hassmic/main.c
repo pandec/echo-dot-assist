@@ -1150,7 +1150,7 @@ void core_wyoming_frame(const void *pcm, size_t len, int listen)
 {
     if (!atomic_load(&streaming) || !req_open || !core_wyoming_wake() || !wy_call_ready()) return;
     listening(listen);                  /* let Amazon's canceller adapt except during near speech */
-    mic_out(pcm, len);                  /* already processed by the Voice pipeline and the call gate */
+    mic_out(pcm, len);                  /* already processed by the call gate */
     mic_level(pcm, len / 2);
 }
 
@@ -4841,6 +4841,7 @@ static void *capture_thread(void *arg)
             }
             got_ms = 0;
         }
+        int asr_gen = call_asr_generation();
         const void *pcm; int n = cap_read(&pcm);
         if (n > 0) got_ms = mono_ms();
         if (n < 0) { fprintf(stderr, "capture: fatal\n"); atomic_store(&quit, 1); wyoming_shutdown(); break; }
@@ -4903,7 +4904,10 @@ static void *capture_thread(void *arg)
             } else { sound_close(); sound_running = 0; }
         }
         if (sound_running) sound_feed(pcm, n / 2);
-        if (atomic_load(&in_call)) {                  /* a call: it gets the mic as the pipeline does; muted, silence */
+        if (asr_gen) {
+            /* call_frame takes core_lock. Keep this outside the ordinary request pump. */
+            call_asr_feed(asr_gen, pcm, n / 2, core_own_sound());
+        } else if (atomic_load(&in_call)) {           /* a call: it gets the mic as the pipeline does; muted, silence */
             static int16_t zeros[1024];
             int own = core_own_sound();             /* our own sounds and replies: not for the other side */
             if (!core_muted()) call_mic(pcm, n / 2, own);
@@ -4914,7 +4918,7 @@ static void *capture_thread(void *arg)
             align_ahead();                              /* outside the lock: it takes up to ~0.1 s on an Echo */
             pthread_mutex_lock(&core_lock);
             uint64_t at = cap_clock() - n / 2;
-            /* Keep local wake and stop detection running above. Once the Voice path takes over there
+            /* Keep local wake and stop detection running above. Once the Wyoming gate takes over there
              * is exactly one sender, with no second pass through the request gain or the replay ring. */
             if (atomic_load(&streaming) && connected && !wy_call_ready()) {
                 if (!replay_from) {
@@ -5078,7 +5082,7 @@ int main(int argc, char **argv)
 {
     const char *manifest = NULL, *input = board.keypad; int port = 0, print_mdns = 0, o;
     micgain_init(&mic_gain, MICGAIN_LEVEL);            /* until the protocol has its saved settings (Wyoming: always) */
-    while ((o = getopt(argc, argv, "P:p:n:w:m:b:z:o:a:i:W:G:LEVSTBDC")) != -1) switch (o) {
+    while ((o = getopt(argc, argv, "P:p:n:w:m:b:z:o:a:i:W:G:LEVSTBDCA")) != -1) switch (o) {
         case 'G': return ring_generate(optarg);     /* root, at the satellite's start (main.sh leds) */
         case 'P': proto = !strcmp(optarg, "wyoming") ? &proto_wyoming : &proto_esphome; break;
         case 'p': port = atoi(optarg); break;
@@ -5098,8 +5102,9 @@ int main(int argc, char **argv)
         case 'B': use_bt = 0; break;
         case 'D': core_duplex = 1; break;
         case 'C': wy_call_opt = 1; break;
+        case 'A': call_wyoming_asr = 1; break;
         case 'T': { char tok[160]; sendspin_init(); sendspin_pairing_token(tok, sizeof tok); puts(tok); return 0; }
-        default: fprintf(stderr, "usage: hassmic [-P esphome|wyoming] [-p port] [-n name] [-w local|remote] [-m manifest] [-b input-device] [-z port] [-o port] [-a port] [-i port] [-W port] [-G dir] [-L] [-E] [-V] [-S] [-D] [-C]\n"); return 2;
+        default: fprintf(stderr, "usage: hassmic [-P esphome|wyoming] [-p port] [-n name] [-w local|remote] [-m manifest] [-b input-device] [-z port] [-o port] [-a port] [-i port] [-W port] [-G dir] [-L] [-E] [-V] [-S] [-D] [-C [-A]]\n"); return 2;
     }
     if (core_duplex && proto != &proto_wyoming) {
         /* ESPHome: Home Assistant's run has finished listening once its reply plays, and the open stream would keep
@@ -5109,8 +5114,9 @@ int main(int argc, char **argv)
     }
     { char eng[24];                                 /* the settings page's "Home Assistant" engine: as -w remote */
       if (core_local_wake && !settings_peek("wake_engine", eng, sizeof eng) && !strcmp(eng, "homeassistant")) core_local_wake = 0; }
-    if (!print_mdns && wy_call_opt && (!core_duplex || !core_local_wake || !board.wyoming_call || !callmic_present())) {
-        fprintf(stderr, "-C requires Wyoming -D, local wake and a supported call microphone\n");
+    if (call_wyoming_asr && !wy_call_opt) { fprintf(stderr, "-A requires -C\n"); return 2; }
+    if (!print_mdns && wy_call_opt && (!core_duplex || !core_local_wake || !board.wyoming_call || (!call_wyoming_asr && !callmic_present()))) {
+        fprintf(stderr, "-C requires Wyoming -D, local wake and a supported microphone\n");
         return 2;
     }
     core_port = port ? port : proto->port;
@@ -5221,6 +5227,7 @@ int main(int argc, char **argv)
     /* Every call's audio, not Drop In's alone: a plugin's and a phone's call too, also where arbitration (and so Drop
      * In) does not run: Wyoming, -w remote, -a 0.  Started by dropin_start only, those calls connected with no audio
      * either way (issue #239).  Both threads sleep on a condition until a call's media begins */
+    if (call_wyoming_asr) fprintf(stderr, "Wyoming: single microphone (micAsr), media output\n");
     if (call_start()) fprintf(stderr, "call: no playout thread, calls have no audio\n");
 
     pthread_t cap_t, play_t, ear_t;

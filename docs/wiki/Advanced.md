@@ -52,6 +52,7 @@ Options for `ARGS`, several separated by spaces (`ARGS="-E -L"`):
 | `-w remote` | The wake word is heard by Home Assistant, not by the Echo: the Echo streams the microphone to it all the time. The same as the engine "Home Assistant" on the settings page, which then cannot change the engine. |
 | `-E` | None of the Echo's own sounds: the wake sound, and the tones of the action button, the microphones, the volume and Bluetooth. Identify and calls still sound. |
 | `-D` | Wyoming only. The microphone keeps streaming while a reply plays. A realtime agent handles interruptions. Some speaker audio can remain in the microphone signal. |
+| `-A` | Use the wake microphone for native Wyoming instead of opening the second recorder. Requires `-C`. |
 | `-C` | Experimental [native Wyoming audio](#native-wyoming-audio) for Echo Show 5 (2nd gen). Requires `-D`, local wake and a compatible client. Off by default. |
 | `-L` | Leave the light ring alone. |
 | `-V` | Leave the volume buttons alone. |
@@ -140,12 +141,14 @@ Connect only while access is authorized. Disconnect to revoke access. A request 
 The Echo keeps the listening indicator on. Mute, the action button (both volume keys together on this model),
 or a recognized local stop command ends the session. A new session needs a new local wake.
 
-The extension uses Amazon's call microphone beside the wake detector and checks for echoes of recent playback.
+The extension checks for echoes of recent playback. By default it opens a second recorder for calls.
+On cronos, if replies are silent, use `-D -C -A` to keep the wake microphone for the entire request.
+This avoids activating the VoIP processor through the recorder. The device applies gain and echo rejection
+to the existing ASR stream. The selected microphone cannot change during a request.
 It shares the audio hardware with calls and cannot take it from an existing call. It creates no phone or Drop In call.
 Echo rejection and interruption depend on the room and speaker level. Use the built-in speaker.
 Native replies use the wake chime's media output. The player leaves the system phone mode alone.
-It still requires the separate `VOICE_COMMUNICATION` recorder beside `HOTWORD`. The amount of hardware
-echo suppression available in this configuration needs a room check. Ordinary calls keep their own mode.
+Only the dual path opens `VOICE_COMMUNICATION` beside `HOTWORD`. Check echo suppression in the room. Ordinary calls keep their own mode.
 The log shows the initial gain, peak and duration of slots returned by OpenSL. Only slots with nonzero
 samples count toward the second duration. Neither counter confirms audible output. No PCM is logged.
 

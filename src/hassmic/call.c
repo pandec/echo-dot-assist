@@ -120,6 +120,7 @@ enum { OPUS_APPLICATION_VOIP = 2048, OPUS_SET_BITRATE = 4002, OPUS_SET_COMPLEXIT
 static pthread_mutex_t ml = PTHREAD_MUTEX_INITIALIZER;   /* everything below; taken after dropin.c's */
 static pthread_cond_t live_cond = PTHREAD_COND_INITIALIZER;
 static atomic_int running, mic_running;
+int call_wyoming_asr;
 static int player_gen = -1;             /* includes opening and closing, under ml */
 static struct {
     int live, gen, codec, who;          /* who: whose call (call.h's claim) */
@@ -228,7 +229,10 @@ int call_gen_is(int gen)
 int call_begin(int who, int codec, void (*send)(const uint8_t *, size_t, uint32_t, void *), void *arg)
 {
     if (who == CALL_NOBODY || call_claimed() != who || (codec != CALL_CODEC_OPUS && codec != CALL_CODEC_PCM)) return -1;    /* (media only for the call that has the claim) */
-    if (who == CALL_WYOMING && (codec != CALL_CODEC_PCM || !atomic_load(&mic_running) || !callmic_present())) return -1;
+    if (who == CALL_WYOMING) {
+        if (codec != CALL_CODEC_PCM || !atomic_load(&running)) return -1;
+        if (!call_wyoming_asr && (!atomic_load(&mic_running) || !callmic_present())) return -1;
+    }
     pthread_mutex_lock(&ml);
     m.gen++; m.live = 1; m.send = send; m.arg = arg; m.tx_seq = 0; m.codec = codec; m.who = who;
     m.failed = m.flags = 0;
@@ -467,7 +471,8 @@ static void send_frame_locked(int gen, const int16_t *pcm, int own, int hfp)
     pthread_mutex_lock(&ml);
     /* A blocked read or sender can outlive its owner. Never assign its samples to the next request or call. */
     int wy = m.who == CALL_WYOMING;
-    if (!m.live || m.gen != gen || !m.send || (wy && (!hfp || m.failed || atomic_load(&voip_gen) != gen))) {
+    int wrong_source = call_wyoming_asr ? hfp : !hfp;
+    if (!m.live || m.gen != gen || !m.send || (wy && (wrong_source || m.failed || atomic_load(&voip_gen) != gen))) {
         pthread_mutex_unlock(&ml); return;
     }
     send = m.send; arg = m.arg; codec = m.codec;
@@ -518,7 +523,7 @@ static void send_frame_locked(int gen, const int16_t *pcm, int own, int hfp)
     int over = farend && lv >= far_hold + es_c + DOUBLE_TALK_DB;
     /* On the uncapped Voice path, learning a loud talker's first frame as echo raises the threshold above
      * the rest of the word. Freeze the estimate during a possible interruption, including its first frames. */
-    int candidate = wy && !own && over && lv > floor_db + NEAR_DB && lv > NEAR_MIN_HFP_DB;
+    int candidate = wy && !own && over && lv > floor_db + NEAR_DB && lv > (hfp ? NEAR_MIN_HFP_DB : NEAR_MIN_DB);
     if (wy) over = candidate && !wy_echo(gen, f, now);
     dt_n = over ? dt_n + 1 : 0;
     if (farend && !own && !candidate && dt_n < dt_need) {
@@ -574,10 +579,8 @@ static void send_frame_locked(int gen, const int16_t *pcm, int own, int hfp)
     if (len > 0) send(op, (size_t)len, seq, arg);
 }
 
-void call_mic(const int16_t *pcm, size_t n, int own)
+static void mic_samples(int gen, const int16_t *pcm, size_t n, int own)
 {
-    int gen;
-    pthread_mutex_lock(&ml); gen = m.live ? m.gen : -1; pthread_mutex_unlock(&ml);
     if (!atomic_load(&running) || gen < 0) { mic_n = 0; return; }
     /* what was left of a 20 ms frame belongs to the call it came in: a call that ended without a call_mic after it
      * (the capture thread feeds only while one is live) left its last 10 ms to start the next one with, another
@@ -589,6 +592,28 @@ void call_mic(const int16_t *pcm, size_t n, int own)
         memcpy(mic + mic_n, pcm, k * 2); mic_n += k; pcm += k; n -= k;
         if (mic_n == FRAME) { send_frame(gen, mic, own, 0); mic_n = 0; }
     }
+}
+
+void call_mic(const int16_t *pcm, size_t n, int own)
+{
+    pthread_mutex_lock(&ml);
+    int gen = m.live && m.who != CALL_WYOMING ? m.gen : -1;
+    pthread_mutex_unlock(&ml);
+    mic_samples(gen, pcm, n, own);
+}
+
+int call_asr_generation(void)
+{
+    if (!call_wyoming_asr || call_claimed() != CALL_WYOMING) return 0;
+    int gen = atomic_load(&voip_gen);
+    return gen > 0 && call_wyoming_status(gen) >= 0 ? gen : 0;
+}
+
+void call_asr_feed(int gen, const int16_t *pcm, size_t n, int own)
+{
+    /* A read can straddle a stop, mute or new wake. Never relabel that block. */
+    if (!gen || gen != call_asr_generation() || core_muted()) { mic_n = 0; return; }
+    mic_samples(gen, pcm, n, own);
 }
 
 static void wait_call_over(int gen)
@@ -608,6 +633,7 @@ static void *callmic_thread(void *arg)
         while (!m.live) pthread_cond_wait(&live_cond, &ml);
         int gen = m.gen, wy = m.who == CALL_WYOMING;
         pthread_mutex_unlock(&ml);
+        if (wy && call_wyoming_asr) { wait_call_over(gen); continue; }
         if (!callmic_present()) { if (wy) media_failed(gen); wait_call_over(gen); continue; }
         long long t0 = now_ms();
         while (atomic_load(&voip_gen) != gen && call_gen_is(gen) && now_ms() - t0 < 1500) usleep(10000);

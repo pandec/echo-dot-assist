@@ -38,7 +38,11 @@ enum { CALL_CODEC_OPUS, CALL_CODEC_PCM };
 int  call_begin(int who, int codec, void (*send)(const uint8_t *frame, size_t len, uint32_t seq, void *arg), void *arg);
 void call_end(int gen);
 int  call_gen_is(int gen);             /* backend: still wanted during a slow open? */
-/* Wyoming only. No fallback to micAsr. Status: -1 failed or stale, else the gate's flags.
+/* Set before the worker threads start. Never switch microphones during a request. */
+extern int call_wyoming_asr;
+int call_asr_generation(void);          /* snapshot before the microphone read, zero outside Wyoming ASR */
+void call_asr_feed(int gen, const int16_t *pcm, size_t n, int own);
+/* Wyoming only. Status: -1 failed or stale, else the gate's flags.
  * Clear drops buffered playback on interruption and preserves the reference of what already played. */
 enum { CALL_LISTEN = 1, CALL_NEAR = 2 }; /* listening includes the hangover, near is this frame only */
 int  call_wyoming_status(int gen);

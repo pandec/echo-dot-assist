@@ -215,6 +215,7 @@ int main(void)
     call_release(CALL_HFP);
     closed();
     id = offer();
+    atomic_store(&running, 1);
     event("hassmic-call-start", id, 0); /* no microphone worker */
     closed();
     atomic_store(&mic_running, 1);
@@ -279,6 +280,36 @@ int main(void)
     for (int phase = 0; phase < 4; phase++) delayed_echo(320, 36 + phase);
     gen = begin(); count = frames; client = -1; core_link(0, 0); feed_frame(gen, 3200); closed();
     assert(frames == count);
+    /* The single recorder path has its own generation. No HFP or untagged ASR
+     * callbacks, partial old blocks or a stale read can cross into the next wake. */
+    client = 123; call_wyoming_asr = 1; present = 0;
+    atomic_store(&mic_running, 0);
+    atomic_store(&running, 1);
+    gen = begin(); count = frames;
+    assert(call_asr_generation() == gen);
+    feed_frame(gen, 4000);
+    call_mic(zeros, FRAME, 0);
+    assert(frames == count);
+    call_asr_feed(gen, zeros, FRAME, 0);
+    assert(wy_call_ready() && !wc.near && frames == count + 1);
+    for (int i = 0; i < FRAME; i++) samples[i] = i & 8 ? 400 : -400;
+    call_asr_feed(gen, samples, FRAME, 0);
+    assert(wc.near && frames == count + 2);
+    call_asr_feed(gen, samples, FRAME / 2, 0);
+    event("hassmic-call-stop", wc.id, 0); closed();
+    assert(!call_asr_generation());
+    next = begin();
+    call_asr_feed(gen, samples, FRAME, 0);
+    call_asr_feed(next, zeros, FRAME / 2, 0);
+    assert(!wy_call_ready() && frames == count + 2);
+    call_asr_feed(next, zeros, FRAME / 2, 0);
+    assert(wy_call_ready() && frames == count + 3 && !memcmp(out, zeros, sizeof out));
+    muted = 1;
+    call_asr_feed(next, samples, FRAME, 0);
+    wy_call_tick(); closed();
+    assert(frames == count + 3);
+    muted = 0; call_wyoming_asr = 0; present = 1;
+    atomic_store(&mic_running, 1);
     client = 123; gen = begin();
     assert(wy_call_shutdown() == gen && shutdowns == 1 && failed);
     closed();
