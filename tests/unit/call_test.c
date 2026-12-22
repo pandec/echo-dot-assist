@@ -150,11 +150,18 @@ int main(void)
     int16_t frames[60][CALL_FRAME]; long ph2 = 0;
     for (int i = 0; i < 60; i++) tone(frames[i], CALL_FRAME, 440, -20, &ph2);
     struct call_stats st0; call_stats(&st0);
+    /* Pace against one clock as in the HFP tests. Repeated relative sleeps can
+     * exhaust the whole prebuffer on macOS and inject an unintended second gap. */
+    long long due = now_us();
     for (int i = 0; i < 60; i++) {
         if (i == 30) continue;                         /* lost on the way */
         if (i == 20) call_rx(gen, 99999, (const uint8_t *)frames[i], 300);   /* not a frame of this media: dropped */
         call_rx(gen, (uint32_t)i, (const uint8_t *)frames[i], CALL_PCM_BYTES);
-        if (i >= 6) usleep(20000);                      /* six ahead, then at the call's pace: 100 ms of slack for a busy PC */
+        if (i >= 6) {
+            due += 20000;
+            long long wait = due - now_us();
+            if (wait > 0) usleep((useconds_t)wait);
+        }
     }
     usleep(600000);                                     /* what was ahead, and the concealment after it, played */
     struct call_stats st; call_stats(&st);
