@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <sys/socket.h>
 #include "wyoming.h"
+#include "wy_voice.h"
 
 static long long ms = 10000;
 static int fake_clock(clockid_t clock, struct timespec *t)
@@ -175,6 +176,19 @@ static void delayed_echo(int delay_ms, int offset)
 
 int main(void)
 {
+    /* The speaker has 31 indices. Voice is louder than media at the same nonzero
+     * index. A native call must start attenuated, even before its first sample. */
+    assert(wy_voice_trim(-1) == 0 && wy_voice_trim(0) == 0 && wy_voice_trim(1) == 0);
+    assert(wy_voice_trim(101) == 0 && wy_voice_trim(100) == 1);
+    for (int i = 2; i <= 100; i++) {
+        float trim = wy_voice_trim(i);
+        assert(trim > 0 && trim <= 1 && trim >= wy_voice_trim(i - 1));
+    }
+    assert(wy_voice_trim(49) == wy_voice_trim(50) && wy_voice_trim(50) == wy_voice_trim(51));
+    assert(fabsf(20 * log10f(wy_voice_trim(40)) + 14.197f) < 0.01f);
+    assert(fabsf(20 * log10f(wy_voice_trim(50)) + 10.871f) < 0.01f);
+    assert(fabsf(20 * log10f(wy_voice_trim(80)) + 3.794f) < 0.01f);
+
     client = 123;                      /* only capture_event sees this value */
     start();
     assert(!strstr(last, "hassmic_call_id"));

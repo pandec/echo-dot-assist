@@ -24,6 +24,7 @@
 #include "statefile.h"
 #include "logread.h"
 #include "tsguard.h"
+#include "wy_voice.h"
 #include <stdatomic.h>
 #include <sys/system_properties.h>
 #include <SLES/OpenSLES.h>
@@ -421,6 +422,7 @@ void cap_close(void)
 /* audio_*_gain (separate volumes, main.c): our own PCM turned down, as audio_mixer.c does, before the player gets it.
  * Not the player's volume: Amazon's audio stack puts a track back to 1.0 (vol_write's note below).  1 = 65536 */
 static atomic_int music_q16 = 65536, tts_q16 = 65536, call_q16 = 65536;
+static atomic_int wy_trim_q16;                   /* muted until the main mixer setting is known */
 static int q16(float g) { return (int)lroundf((g < 0 ? 0 : g > 1 ? 1 : g) * 65536); }
 void audio_music_gain(float g) { atomic_store(&music_q16, q16(g)); }
 void audio_tts_gain(float g) { atomic_store(&tts_q16, q16(g)); }
@@ -440,6 +442,7 @@ struct tsrec {
 
 struct pstream {
     SLObjectItf obj; SLPlayItf play; SLAndroidSimpleBufferQueueItf q;
+    int wy_voice, peak;                         /* native Wyoming only, peak after software attenuation */
     atomic_int *gain;                           /* audio_*_gain's for this stream; NULL: none (earcons: main.c scales them) */
     float g;                                    /* the gain now, gliding towards *gain's */
     pthread_mutex_t lock; pthread_cond_t cond;
@@ -475,7 +478,7 @@ static struct pstream voice = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHRE
  * constants in its boot oat) up to Android 7; Android 9 (athena, SDK 28) has four more methods before them (the player
  * tracking calls), so setStreamVolume = 7 and getStreamMaxVolume = 14 (14 answers 30 as "dumpsys audio" says; 3 is a
  * one-way call there, which gets no reply at all, and 10 answers 0; read off the replies' types and the audio log,
- * 2026-10-15).  Every player of ours is on the music stream, and Fire OS aliases system, voice call and TTS
+ * 2026-10-15).  Players use music except for native Wyoming. Fire OS aliases system, voice call and TTS
  * to it ("dumpsys audio": one index for all of them), so it is the one volume, as MainVolume is the Dots' mixer's.  Not
  * the player's own volume (SLVolumeItf, AudioTrack::setVolume): Amazon's audio stack put a track back to 1.0 some 70 ms
  * after it started on the first Echo Show ("TrackVolumeChanged ... track_volume=1.0"), so a sound began at our level and
@@ -594,6 +597,7 @@ void vol_write(enum vol which, int v)
 {
     if (which == VOL_MUTE) return;
     v = v < 0 ? 0 : v > 100 ? 100 : v;
+    if (which == VOL_MAIN && board.wyoming_call) atomic_store(&wy_trim_q16, q16(wy_voice_trim(v)));
     pthread_mutex_lock(&vol_lock);
     vol_load();
     int changed = vols[which] != v;
@@ -1051,6 +1055,12 @@ static long long t_queued_us(struct pstream *s)
  * sound). */
 static void route_settle(void) { for (int i = 0; i < 75 && btout_moving(); i++) usleep(20000); }
 
+static float player_gain(struct pstream *s)
+{
+    float g = gain_of(s->gain);
+    return s->wy_voice ? g * gain_of(&wy_trim_q16) : g;
+}
+
 static int s_open(struct pstream *s, unsigned rate, unsigned channels, SLint32 stream_type)
 {
     if (!engine_ok() || !rate || channels < 1 || channels > 2) return -1;
@@ -1071,8 +1081,11 @@ static int s_open(struct pstream *s, unsigned rate, unsigned channels, SLint32 s
         return -1;
     }
     SLAndroidConfigurationItf cfg;
-    if ((*s->obj)->GetInterface(s->obj, SL_IID_ANDROIDCONFIGURATION, &cfg) == SL_RESULT_SUCCESS) {
-        (*cfg)->SetConfiguration(cfg, SL_ANDROID_KEY_STREAM_TYPE, &stream_type, sizeof stream_type);
+    s->wy_voice = stream_type == SL_ANDROID_STREAM_VOICE;
+    s->peak = 0;
+    SLresult configured = (*s->obj)->GetInterface(s->obj, SL_IID_ANDROIDCONFIGURATION, &cfg);
+    if (configured == SL_RESULT_SUCCESS) {
+        configured = (*cfg)->SetConfiguration(cfg, SL_ANDROID_KEY_STREAM_TYPE, &stream_type, sizeof stream_type);
         /* OpenSL ES defaults a buffer-queue player to PERFORMANCE_LATENCY (AUDIO_OUTPUT_FLAG_FAST).  On Android 9
          * (athena, enforcing SELinux), AudioTrack asks system_server's SchedulingPolicyService to boost its callback
          * thread to SCHED_FIFO; without setsched on u:r:su:s0 that fails with SecurityException and AudioTrack blocks
@@ -1086,6 +1099,11 @@ static int s_open(struct pstream *s, unsigned rate, unsigned channels, SLint32 s
             (*cfg)->SetConfiguration(cfg, SL_ANDROID_KEY_PERFORMANCE_MODE, &perf, sizeof perf);
         }
     }
+    if (s->wy_voice && configured != SL_RESULT_SUCCESS) {
+        fprintf(stderr, "audio: native voice stream refused (%u)\n", (unsigned)configured);
+        (*s->obj)->Destroy(s->obj); s->obj = NULL;
+        return -1;
+    }
     if ((*s->obj)->Realize(s->obj, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS ||
         (*s->obj)->GetInterface(s->obj, SL_IID_PLAY, &s->play) != SL_RESULT_SUCCESS ||
         (*s->obj)->GetInterface(s->obj, SL_IID_ANDROIDSIMPLEBUFFERQUEUE, &s->q) != SL_RESULT_SUCCESS ||
@@ -1098,7 +1116,8 @@ static int s_open(struct pstream *s, unsigned rate, unsigned channels, SLint32 s
     s->slot = s->bps / 50 & ~3u;
     s->buf = malloc((size_t)s->slot * PLAY_NBUF);
     if (!s->buf) { (*s->obj)->Destroy(s->obj); s->obj = NULL; return -1; }
-    s->busy = s->next = s->head = 0; s->written = s->consumed = 0; s->last_cb = now_ms(); s->g = gain_of(s->gain);
+    s->busy = s->next = s->head = 0; s->written = s->consumed = 0; s->last_cb = now_ms(); s->g = player_gain(s);
+    if (s->wy_voice) fprintf(stderr, "audio: Wyoming voice stream, initial PCM gain %.4f\n", s->g);
     s->rate = rate; s->fsz = channels * 2; s->opened = now_ms(); s->ts_pos = s->ts_ns = 0; tsg_reset(&s->tg, board.music_ts_trusted, behind_known, behind_us, waking_us);
     s->rec_h = s->rec_n = 0; s->rec_after = 0; s->rec_done = 0; s->rec_full = 0; s->out = s->dev = -2; s->set_guess = 0;
     s->track = s->timed ? track_of(s->obj) : NULL;
@@ -1122,7 +1141,14 @@ static int s_write(struct pstream *s, const void *data, size_t len)
             }
         }
         char *slot = s->buf + (size_t)s->next * s->slot;
-        gain_glide(slot, p, n, s->bps / 2, &s->g, gain_of(s->gain));
+        gain_glide(slot, p, n, s->bps / 2, &s->g, player_gain(s));
+        if (s->wy_voice) {
+            for (size_t i = 0; i + 1 < n; i += 2) {
+                int16_t v;
+                memcpy(&v, slot + i, sizeof v);
+                if (abs(v) > s->peak) s->peak = abs(v);
+            }
+        }
         if ((*s->q)->Enqueue(s->q, slot, n) != SL_RESULT_SUCCESS) { pthread_mutex_unlock(&s->lock); return -1; }
         atomic_store(&last_out, now_ms());
         s->lens[s->next] = n; s->busy++; s->next = (s->next + 1) % PLAY_NBUF; s->written += n;
@@ -1172,6 +1198,8 @@ static void s_close(struct pstream *s, int drain)
     (*s->play)->SetPlayState(s->play, SL_PLAYSTATE_STOPPED);
     (*s->q)->Clear(s->q);
     (*s->obj)->Destroy(s->obj);
+    if (s->wy_voice) fprintf(stderr, "audio: Wyoming voice stream, peak %d/32768, OpenSL consumed %lld ms\n",
+                             s->peak, s->consumed * 1000 / s->bps);
     s->obj = NULL; s->play = NULL; s->q = NULL;
     free(s->buf); s->buf = NULL;
     s->busy = 0; s->track = NULL; s->ts_ns = 0;
@@ -1219,7 +1247,7 @@ void      plug_close(void) { s_close(&plug, 0); }
  *    setMode wants a binder of the caller's to watch, which a native daemon cannot hand it through the service tool.
  *    Below AudioService, as audio_a2dp_route is; set back as the call's stream closes, and at the next start if a run
  *    ended inside a call (state/call-mode);
- *  - the call's player on the music stream, not stock's voice stream (voip_open says why: its volume curve);
+ *  - the native Wyoming player on stock's voice stream, other calls on music (voip_open);
  *  - the recorder on VOICE_COMMUNICATION beside the assistant's, as stock's: Fire OS's policy
  *    (startInput_fosExt_allowMultipleInputStreams) lets a second recorder start only where every one running is
  *    HOTWORD (1999), 2999 or 3000, or the new one is, and stock's wake word records HOTWORD.  So does the assistant's
@@ -1317,12 +1345,10 @@ int voip_open(unsigned rate, unsigned channels, int strict_gen)
         return -1;
     }
     pthread_mutex_unlock(&mode_mu);
-    /* The music stream, not stock's voice stream: Fire OS gives both one index, but not one curve (the Show 5's
-     * "dumpsys media.audio_policy", 2026-11-26: speaker VOICE_CALL -24..0 dB over the index, MUSIC -58..0), so at a low
-     * volume a call on the voice stream played far louder than the volume set, and board.volume_curve, measured on the
-     * music stream, no longer said what it plays at.  The echo reference is libasp's Playback pipeline, every stream's
-     * (asp_open: pipeline 3 whatever the stream), and the call path is the recorder's source: neither needs it */
-    int r = s_open(&voip, rate, channels, SL_ANDROID_STREAM_MEDIA);
+    /* On cronos, Fire OS reported zero VoIP volume with a media player in communication mode.
+     * Use the voice stream for the native Wyoming session only. wy_voice_trim compensates
+     * its louder curve before OpenSL receives any PCM. Other callers keep their original route. */
+    int r = s_open(&voip, rate, channels, strict_gen ? SL_ANDROID_STREAM_VOICE : SL_ANDROID_STREAM_MEDIA);
     /* no player: the playout never calls voip_close (call.c), so the mode is set back here */
     if (r < 0) { pthread_mutex_lock(&mode_mu); if (voip_moded) mode_back(); pthread_mutex_unlock(&mode_mu); }
     return r;

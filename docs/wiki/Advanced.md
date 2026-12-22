@@ -143,6 +143,9 @@ or a recognized local stop command ends the session. A new session needs a new l
 The extension uses Amazon's call microphone beside the wake detector and checks for echoes of recent playback.
 It shares the audio hardware with calls and cannot take it from an existing call. It creates no phone or Drop In call.
 Echo rejection and interruption depend on the room and speaker level. Use the built-in speaker.
+Native replies use the Android voice stream. The player attenuates PCM to compensate for the difference between
+the speaker's voice and media curves. It does not raise the system volume. Check the initial gain, peak and
+OpenSL consumption in the device log. These counters cannot confirm audible output. Other calls still use media.
 
 #### Gateway protocol
 
