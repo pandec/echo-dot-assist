@@ -176,18 +176,22 @@ static void delayed_echo(int delay_ms, int offset)
 
 int main(void)
 {
-    /* The speaker has 31 indices. Voice is louder than media at the same nonzero
-     * index. A native call must start attenuated, even before its first sample. */
-    assert(wy_voice_trim(-1) == 0 && wy_voice_trim(0) == 0 && wy_voice_trim(1) == 0);
-    assert(wy_voice_trim(101) == 0 && wy_voice_trim(100) == 1);
-    for (int i = 2; i <= 100; i++) {
-        float trim = wy_voice_trim(i);
-        assert(trim > 0 && trim <= 1 && trim >= wy_voice_trim(i - 1));
-    }
-    assert(wy_voice_trim(49) == wy_voice_trim(50) && wy_voice_trim(50) == wy_voice_trim(51));
-    assert(fabsf(20 * log10f(wy_voice_trim(40)) + 14.197f) < 0.01f);
-    assert(fabsf(20 * log10f(wy_voice_trim(50)) + 10.871f) < 0.01f);
-    assert(fabsf(20 * log10f(wy_voice_trim(80)) + 3.794f) < 0.01f);
+    assert(wy_media_allowed(1, 0, 1, 0));
+    assert(!wy_media_allowed(0, 0, 1, 0));
+    assert(!wy_media_allowed(1, 1, 1, 0));
+    assert(!wy_media_allowed(1, 0, 0, 0));
+    assert(!wy_media_allowed(1, 0, 1, 1));
+    struct wy_meter meter = {0};
+    int16_t samples[FRAME] = {0};
+    wy_consumed(&meter, wy_peak((char *)samples, sizeof samples), sizeof samples);
+    assert(!meter.nonzero && !meter.peak);
+    samples[FRAME - 1] = INT16_MIN;
+    int peak = wy_peak((char *)samples, sizeof samples);
+    assert(peak == 32768 && !meter.nonzero);
+    wy_consumed(&meter, peak, sizeof samples);
+    wy_consumed(&meter, 0, sizeof samples);
+    wy_consumed(&meter, 31, sizeof samples);
+    assert(meter.peak == 32768 && meter.nonzero == 2 * CALL_PCM_BYTES);
 
     client = 123;                      /* only capture_event sees this value */
     start();

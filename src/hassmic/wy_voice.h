@@ -1,21 +1,34 @@
-/* Fire OS on cronos (Android 7.1), speaker curves from dumpsys media.audio_policy (index 0..30).
- * A voice track uses the same index as music, but is much louder at low indices. Apply
- * only the difference to the PCM. Never change the system volume or amplify samples. */
+/* Native Wyoming on cronos. Use the built-in media output and a separate call microphone.
+ * Count returned slots only. A silent padding slot is not evidence that a reply played. */
 #ifndef HASSMIC_WY_VOICE_H
 #define HASSMIC_WY_VOICE_H
 
-#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
-static inline float wy_voice_trim(int mixer)
+static inline int wy_media_allowed(int call_mic, int a2dp, int settled, int phone_mode)
 {
-    if (mixer <= 0 || mixer > 100) return 0;
-    int index = (mixer * 30 + 50) / 100;
-    if (!index) return 0;
-    float x = index * (100.0f / 30);
-    float music = x <= 20 ? -58 + (x - 1) * (18.0f / 19) :
-                  x <= 60 ? -40 + (x - 20) * (23.0f / 40) : -17 + (x - 60) * (17.0f / 40);
-    float voice = x <= 66 ? -24 + x * (8.0f / 33) : -8 + (x - 66) * (8.0f / 34);
-    return powf(10, fminf(music - voice, 0) / 20);
+    return call_mic && !a2dp && settled && !phone_mode;
+}
+
+struct wy_meter { int peak; long long nonzero; };
+
+static inline int wy_peak(const char *pcm, size_t bytes)
+{
+    int peak = 0;
+    for (size_t i = 0; i + 1 < bytes; i += 2) {
+        int16_t v;
+        memcpy(&v, pcm + i, sizeof v);
+        if (abs(v) > peak) peak = abs(v);
+    }
+    return peak;
+}
+
+static inline void wy_consumed(struct wy_meter *meter, int peak, unsigned bytes)
+{
+    if (peak > meter->peak) meter->peak = peak;
+    if (peak) meter->nonzero += bytes;
 }
 
 #endif

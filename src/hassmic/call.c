@@ -167,7 +167,7 @@ static unsigned ref_n;
 static int16_t wy_ref[REF_N][WY_N];
 static float far_floor;                 /* the quietest the far end has played lately (ml): drops at once, rises 1.5 dB/s */
 static atomic_int src_hfp;              /* the call running now sends micHfp (callmic_thread), not micAsr */
-static atomic_int voip_gen = -1;        /* the call whose Voip stream is open (call mode on): the playout's */
+static atomic_int voip_gen = -1;        /* the call whose playback stream is open: the playout's */
 static atomic_llong hfp_at;             /* when callmic_thread last had a block of micHfp (now_ms) */
 /* What went to the other side, for the line at the call's end (issue #233: "quiet" from across the room, and the log
  * said nothing of the microphone).  The sender's, read by call_end: a lock of its own, a leaf (call_end runs under
@@ -667,7 +667,7 @@ static void *playout(void *arg)
         OpusDecoder *dec = pcm_codec ? NULL : opus_decoder_create(RATE, 1, &e);
         int16_t last[FRAME]; float fade = 0;           /* PCM: the frame played last, and its level for a concealment */
         if (!open) { fprintf(stderr, "call: cannot open the Voip stream\n"); media_failed(gen); }
-        else atomic_store(&voip_gen, gen);              /* call mode on: callmic_thread may open micHfp */
+        else atomic_store(&voip_gen, gen);              /* player ready: callmic_thread may open micHfp */
         if (!dec && !pcm_codec) fprintf(stderr, "call: no Opus decoder (%d)\n", e);
         memset(last, 0, sizeof last);
         uint32_t next = 0;
@@ -712,7 +712,7 @@ static void *playout(void *arg)
             if (open && voip_write(pcm, sizeof pcm) < 0) {
                 media_failed(gen);
                 fprintf(stderr, "call: the Voip stream failed\n"); voip_close(); open = 0;
-                atomic_store(&voip_gen, -1);            /* call mode off: callmic_thread leaves micHfp */
+                atomic_store(&voip_gen, -1);            /* player gone: callmic_thread leaves micHfp */
             }
             if (!open) usleep(20000);
             pthread_mutex_lock(&ml);
