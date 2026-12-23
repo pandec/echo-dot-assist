@@ -87,6 +87,11 @@ enum { OPUS_APPLICATION_VOIP = 2048, OPUS_SET_BITRATE = 4002, OPUS_SET_COMPLEXIT
  * other end took for the far end talking (wake word ignored, its listening mode never on: STT heard nothing; trace of a
  * call with an empty master bedroom, 2026-10-15).  Quiet speech in micAsr is -55 and up */
 #define NEAR_MIN_DB -58.0f
+/* Single-recorder Wyoming only. A soft follow-up need not beat the decaying
+ * playback peak for another two seconds after the full reference goes quiet.
+ * Never use this lower threshold for an interruption or echo adaptation. */
+#define WY_ASR_SOFT_DB -62.0f
+#define WY_ASR_HANG_MS 180
 /* The far end talks when it plays this far over its own floor (what it sent in its pauses: the noise of its room
  * after its gain, -88..-38 dBFS in that call), and over FAR_DB: an older build on the other side still sends that noise */
 #define FAR_OVER_DB 25.0f
@@ -369,6 +374,7 @@ static float es_c, es_g;                /* echo against what we play, dB (peak h
 static int dt_n;                        /* frames in a row over the echo estimate */
 static float far_hold;                  /* what we play, held: falls FAR_FALL dB a frame */
 static float floor_db;                  /* the room in micAsr */
+static long long soft_until;            /* short gaps in quiet speech between Wyoming replies */
 static long long near_until;            /* this side talked until then (+ LISTEN_HANG_MS) */
 static int listen_on;                   /* what we last asked of core_call_listen */
 static int hfp_warm;                    /* frames of this call's micHfp while the far end played (HFP_WARMUP_MS of them:
@@ -484,7 +490,7 @@ static void send_frame_locked(int gen, const int16_t *pcm, int own, int hfp)
      * Listening mode is the front end's, told to the core: kept across a swap, or a side that talked when micHfp stalled
      * left it on for the rest of the call (the core hears of "off" only on a change of want) */
     if (enc_gen != gen) {                                /* the core cleared it as the last call ended */
-        near_until = 0; listen_on = 0; listen_at = 0;
+        soft_until = near_until = 0; listen_on = 0; listen_at = 0;
         pthread_mutex_lock(&sl); memset(&tx, 0, sizeof tx); tx.gen = gen; pthread_mutex_unlock(&sl);
         /* micHfp says so itself once it opens (callmic_thread), which takes a moment: until then micAsr goes */
         if (!hfp && !callmic_present()) LOGT(call_topic(), "call: the assistant's microphone (micAsr) through the call's gain and gate\n");
@@ -537,11 +543,15 @@ static void send_frame_locked(int gen, const int16_t *pcm, int own, int hfp)
     }
     floor_db = lv < floor_db ? (lv > -90 ? lv : -90) : floor_db + 0.03f;     /* drops at once, rises 1.5 dB/s */
     near = !own && lv > floor_db + NEAR_DB && lv > (hfp ? NEAR_MIN_HFP_DB : NEAR_MIN_DB) && (!farend || dt_n >= dt_need);
+    /* far covers the last ECHO_MS. Keep far_hold, near and CALL_NEAR unchanged.
+     * A new playback frame, even in a short gap between words, closes this path. */
+    if (!wy || hfp || own || far > FAR_DB) soft_until = 0;
+    else if (lv > floor_db + NEAR_DB && lv > WY_ASR_SOFT_DB) soft_until = now + WY_ASR_HANG_MS;
     /* A gate: open while this side talks (and LISTEN_HANG_MS after, unless the far end plays), else ducked.  Ducked only
      * while the far end played (the first try), the gain lifted the room in its pauses from -72 to -48 dBFS while the
      * rest went out at -70: hiss that came and went with every sentence of the other side (2026-10-08) */
     if (own) target = powf(10, SUPPRESS_OWN_DB / 20);
-    else if (!near && (farend || now >= near_until)) target = powf(10, (hfp && !(wy && farend) ? SUPPRESS_HFP_DB : SUPPRESS_DB) / 20);
+    else if (!near && now >= soft_until && (farend || now >= near_until)) target = powf(10, (hfp && !(wy && farend) ? SUPPRESS_HFP_DB : SUPPRESS_DB) / 20);
     /* the gain first: after the ducking it would give the 25 dB back (+24 dB at micAsr's level, measured).  The call
      * pipeline has its own AGC */
     gain.hold = own || farend;                          /* the talker's level is learnt while the other side is quiet */

@@ -145,6 +145,9 @@ The extension checks for echoes of recent playback. By default it opens a second
 On cronos, if replies are silent, use `-D -C -A` to keep the wake microphone for the entire request.
 This avoids activating the VoIP processor through the recorder. The device applies gain and echo rejection
 to the existing ASR stream. The selected microphone cannot change during a request.
+With `-A`, soft speech can pass after 600 ms of quiet playback without requesting an interruption.
+It must exceed −62 dBFS and rise more than 9 dB above the room floor.
+A new reply immediately restores the usual echo gate.
 It shares the audio hardware with calls and cannot take it from an existing call. It creates no phone or Drop In call.
 Echo rejection and interruption depend on the room and speaker level. Use the built-in speaker.
 Native replies use the wake chime's media output. The player leaves the system phone mode alone.

@@ -174,6 +174,63 @@ static void delayed_echo(int delay_ms, int offset)
     for (int k = 0; k < 12; k++) for (int i = 0; i < WY_N; i++) assert(!wy_ref[k][i]);
 }
 
+/* Reproduce a conversational follow-up after the last loud reply frame. Exercise
+ * the real ASR gain and gate, including the transition out of echo suppression. */
+static void quiet_followup(void)
+{
+    int gen = begin();
+    int16_t room[FRAME], soft[FRAME], loud[FRAME];
+    for (int i = 0; i < FRAME; i++) {
+        room[i] = i & 8 ? 7 : -7;       /* -73 dBFS */
+        soft[i] = i & 8 ? 33 : -33;     /* -60 dBFS */
+        loud[i] = i & 32 ? 8192 : -8192;
+    }
+    call_asr_feed(gen, room, FRAME, 0);
+    ref[0].t = ms; ref[0].db = level_db(loud, FRAME); ref_n = 1;
+    wy_reduce(wy_ref[0], loud, WY_N);
+    int first = 0;
+    for (int t = 20; t <= 1200; t += 20) {
+        ms += 20;
+        call_asr_feed(gen, t < 480 ? room : soft, FRAME, 0);
+        assert(!wc.near);  /* soft speech alone never requests an interruption */
+        if (soft_until > ms && !first) first = t;
+        if (t < 600) assert(!soft_until && !near_until);
+    }
+    fprintf(stderr, "quiet follow-up: first open %d ms (0 = missed), output %.1f dBFS\n", first, level_db(out, FRAME));
+    assert(first == 600 && level_db(out, FRAME) > -37 && far_hold > FAR_DB);
+    ms += 20;
+    call_asr_feed(gen, room, FRAME, 0);
+    assert(soft_until > ms && !wc.near); /* a pause between syllables */
+    /* A new loud reply immediately restores double-talk protection. */
+    ref[1].t = ms; ref[1].db = ref[0].db; ref_n = 2;
+    wy_reduce(wy_ref[1], loud, WY_N);
+    for (int i = 0; i < 10; i++) {
+        ms += 20;
+        call_asr_feed(gen, soft, FRAME, 0);
+        assert(!wc.near && !soft_until);
+    }
+    event("hassmic-call-stop", wc.id, 0); closed();
+    gen = begin();
+    for (int i = 0; i < 100; i++) {
+        ms += 20;
+        call_asr_feed(gen, room, FRAME, 0);
+        assert(!wc.near);
+    }
+    call_asr_feed(gen, soft, FRAME, 1);
+    assert(!wc.near && !near_until && !soft_until);
+    call_asr_feed(gen, soft, FRAME, 0);
+    assert(soft_until == ms + 180 && !wc.near);
+    for (int i = 0; i < 10; i++) {
+        ms += 20;
+        call_asr_feed(gen, room, FRAME, 0);
+    }
+    assert(soft_until <= ms && level_db(out, FRAME) < -58);
+    floor_db = -65;                     /* only 5 dB above a louder room */
+    call_asr_feed(gen, soft, FRAME, 0);
+    assert(!wc.near && !near_until && soft_until <= ms);
+    event("hassmic-call-stop", wc.id, 0); closed();
+}
+
 int main(void)
 {
     assert(wy_media_allowed(1, 0, 1, 0));
@@ -308,7 +365,9 @@ int main(void)
     call_asr_feed(next, samples, FRAME, 0);
     wy_call_tick(); closed();
     assert(frames == count + 3);
-    muted = 0; call_wyoming_asr = 0; present = 1;
+    muted = 0;
+    quiet_followup();
+    call_wyoming_asr = 0; present = 1;
     atomic_store(&mic_running, 1);
     client = 123; gen = begin();
     assert(wy_call_shutdown() == gen && shutdowns == 1 && failed);
